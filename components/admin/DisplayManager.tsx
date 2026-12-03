@@ -1,5 +1,7 @@
 'use client';
 
+import Link from 'next/link';
+
 import { useState, useEffect, useMemo } from 'react';
 import {
   Copy,
@@ -18,6 +20,8 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Zap,
+  Globe,
 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
@@ -33,7 +37,7 @@ import { templates } from '@/components/templates';
 import { UptimeStrip } from './UptimeStrip';
 import { PiSetupDialog } from './PiSetupDialog';
 import { decodeThrottled, formatDuration } from '@/lib/monitoring';
-import type { AgentCommand, Display, DisplayEvent, DisplayViewport, SlideContent, SlideOrientation } from '@/lib/db/schema';
+import type { AgentCommand, Display, DisplayEvent, DisplayViewport, SlideContent, SlideOrientation, DisplayDefaultContent } from '@/lib/db/schema';
 import { CANVAS } from '@/components/player/FitCanvas';
 import type { DeviceStatus, DisplayStatusPayload } from '@/app/api/displays/status/route';
 
@@ -174,6 +178,25 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
       );
       toast.error("Couldn't change orientation");
     }
+  }
+
+  async function setDefaultContent(id: string, current: DisplayDefaultContent | null) {
+    const currentUrl = current?.kind === 'url' ? current.url : '';
+    const url = window.prompt(
+      'Web page this screen shows when no override applies (for example the Prayer Wall). Leave empty to show the playlist.',
+      currentUrl,
+    );
+    if (url === null) return;
+    const body = url.trim() ? { defaultContent: { kind: 'url', url: url.trim(), refreshMin: 60 } } : { defaultContent: null };
+    const res = await fetch(`/api/displays/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      toast.error(d.error ?? 'Could not save');
+      return;
+    }
+    const updated = (await res.json()) as Display;
+    setDisplays((arr) => arr.map((d) => (d.id === id ? { ...d, defaultContent: updated.defaultContent ?? null } : d)));
+    toast.success(url.trim() ? 'This screen shows the web page by default now' : 'Back to the playlist');
   }
 
   async function toggleActive(id: string, current: boolean) {
@@ -321,6 +344,7 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
           now={now}
           baseUrl={BASE_URL}
           onToggleActive={toggleActive}
+          onDefaultContent={setDefaultContent}
           onDelete={deleteDisplay}
           onChangeOrientation={changeOrientation}
           onCommand={sendCommand}
@@ -427,6 +451,7 @@ function DisplayCard({
   now,
   baseUrl,
   onToggleActive,
+  onDefaultContent,
   onDelete,
   onChangeOrientation,
   onCommand,
@@ -441,6 +466,7 @@ function DisplayCard({
   now: number;
   baseUrl: string;
   onToggleActive: (id: string, current: boolean) => void;
+  onDefaultContent: (id: string, current: DisplayDefaultContent | null) => void;
   onDelete: (id: string) => void;
   onChangeOrientation: (id: string, next: SlideOrientation) => void;
   onCommand: (id: string, command: AgentCommand) => void;
@@ -597,6 +623,23 @@ function DisplayCard({
                         ? `Offline · last seen ${ago(status.lastHeartbeatAt, now)}`
                         : 'Never checked in'}
               </p>
+              {status?.content && (
+                <p className="text-xs mt-1">
+                  {status.content.override ? (
+                    <span className="text-amber-800">
+                      <Zap size={11} className="inline -mt-0.5 mr-1" />
+                      Override: <span className="font-medium">{status.content.override.name}</span>
+                      {status.content.override.endsAt ? ` until ${new Date(status.content.override.endsAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ' until ended'}
+                      {' · '}
+                      <Link href={'/admin/overrides' as never} className="underline underline-offset-2">manage</Link>
+                    </span>
+                  ) : status.content.defaultKind === 'url' ? (
+                    <span className="text-navy/60">Showing its web page by default</span>
+                  ) : status.content.nextChangeAt ? (
+                    <span className="text-navy/50">Playlist · next scheduled change {new Date(status.content.nextChangeAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>
+                  ) : null}
+                </p>
+              )}
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <Switch checked={d.active} onCheckedChange={() => onToggleActive(d.id, d.active)} />
@@ -608,6 +651,9 @@ function DisplayCard({
                   <MoreHorizontal size={16} />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
+                  <DropdownMenuItem onClick={() => onDefaultContent(d.id, d.defaultContent ?? null)}>
+                    <Globe className="w-4 h-4 mr-2" /> {d.defaultContent?.kind === 'url' ? 'Change default web page…' : 'Show a web page by default…'}
+                  </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => onCommand(d.id, 'reload')}>
                     <RefreshCw className="w-4 h-4 mr-2" /> Reload player
                   </DropdownMenuItem>

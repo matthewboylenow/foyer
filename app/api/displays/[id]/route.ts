@@ -35,6 +35,21 @@ export async function PATCH(
   if ('hardware' in body) {
     update.hardware = ['pi', 'optisigns', 'browser'].includes(body.hardware) ? body.hardware : 'browser';
   }
+  if ('defaultContent' in body) {
+    // null or {kind:'playlist'} → the playlist; {kind:'url', url, refreshMin?} → a web page.
+    const dc = body.defaultContent as { kind?: string; url?: string; refreshMin?: number } | null;
+    if (!dc || dc.kind === 'playlist') update.defaultContent = null;
+    else if (dc.kind === 'url' && typeof dc.url === 'string') {
+      try {
+        const u = new URL(dc.url.trim());
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error();
+        const refreshMin = Number(dc.refreshMin);
+        update.defaultContent = { kind: 'url', url: u.href, refreshMin: Number.isFinite(refreshMin) && refreshMin >= 1 ? Math.min(1440, Math.round(refreshMin)) : 60 };
+      } catch {
+        return Response.json({ error: 'The web page address must start with https://' }, { status: 400 });
+      }
+    } else return Response.json({ error: 'Bad default content' }, { status: 400 });
+  }
 
   const [updated] = await db.update(displays).set(update).where(eq(displays.id, id)).returning();
   if (!updated) return Response.json({ error: 'Not found' }, { status: 404 });

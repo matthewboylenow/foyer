@@ -52,6 +52,17 @@ or anything under `/admin`: those are live, and the smoke test mocks them
 at the page level. Media cached by the worker is keyed by full URL, so a
 changed file must get a new name (already the rule for `public/media`).
 
+## Overrides and default content
+
+Overrides (`lib/overrides`) are live: they are inputs to the version
+document through the pointer record's `overridesVersion` and the override
+boundaries, never through the snapshot. Anything that changes what an
+override shows (its row, a slide it references, the tenant time zone)
+must end with `touchPubOverrides(tenantId)`. The builder applies the
+winner in `buildManifestFromNeon`; the player knows nothing about
+overrides, it just plays the manifest. Recurring rules are evaluated in
+the tenant's `settings.timezone`; never in the server's zone.
+
 ## Media files
 
 Media rows carry `sha256` and `bytes`; the manifest lists them with an

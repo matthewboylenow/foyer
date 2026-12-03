@@ -1,8 +1,9 @@
-import { and, count, desc, eq, gte, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { displays, displayEvents, errors, settings, tenants } from '@/lib/db/schema';
+import { devices, displays, displayEvents, errors, overrides, settings, tenants } from '@/lib/db/schema';
 import type { AgentCommand, Display, DisplayEvent, Settings } from '@/lib/db/schema';
 import {
+  agentStatus,
   formatDuration,
   isQuietHour,
   offlineAfterSec,
@@ -14,6 +15,7 @@ import { live, liveDegraded } from '@/lib/live';
 import {
   cached,
   clearOfflineFlag,
+  getDeviceLiveMany,
   getPlayerLiveMany,
   queueAgentCommand,
   recentPlayerErrorCount,
@@ -52,7 +54,7 @@ import { backfillMediaHashes } from '@/lib/media/hash';
 // ─── Display row cache ───────────────────────────────────────────────────────
 
 /** Columns the public player and agent routes need from the display row. */
-export type DisplayCore = Pick<Display, 'id' | 'tenantId' | 'name' | 'active' | 'orientation' | 'hardware' | 'offlineSince'>;
+export type DisplayCore = Pick<Display, 'id' | 'tenantId' | 'name' | 'active' | 'orientation' | 'hardware' | 'offlineSince' | 'defaultContent'>;
 
 const DISPLAY_CACHE_SEC = 10 * 60;
 
@@ -80,9 +82,9 @@ export async function getDisplayCached(displayId: string): Promise<DisplayCore |
   const hit = await cached<{ d: DisplayCore | null }>('global', `display:${displayId}`, DISPLAY_CACHE_SEC, async () => {
     const row = await db.query.displays.findFirst({
       where: eq(displays.id, displayId),
-      columns: { id: true, tenantId: true, name: true, active: true, orientation: true, hardware: true },
+      columns: { id: true, tenantId: true, name: true, active: true, orientation: true, hardware: true, defaultContent: true },
     });
-    return { d: row ? { ...row, offlineSince: null } : null };
+    return { d: row ? { ...row, defaultContent: row.defaultContent ?? null, offlineSince: null } : null };
   });
   memoryDisplays.set(displayId, { at: Date.now(), d: hit.d });
   return hit.d;
@@ -543,4 +545,67 @@ export async function pruneLegacyLoadEvents(now = new Date()): Promise<number> {
     .where(and(eq(displayEvents.kind, 'load'), lt(displayEvents.at, cutoff)))
     .returning({ id: displayEvents.id });
   return rows.length;
+}
+
+// ─── Scheduled events: are the screens ready? ───────────────────────────────
+
+/**
+ * Before an override starts (24 h and 2 h ahead), check every Raspberry Pi
+ * it targets: online, and every file of the current manifest on disk
+ * (the manifest lists upcoming media too, so "nothing missing" means the
+ * event's files are there). Email the alert list once per window when a
+ * device is not ready. Runs from the cron; one small Neon read per tenant
+ * per run, nothing when no override is coming up.
+ */
+export async function preEventAlerts(now = new Date()): Promise<number> {
+  const windows: { label: string; ms: number }[] = [{ label: '24h', ms: 24 * 3600_000 }, { label: '2h', ms: 2 * 3600_000 }];
+  const soon = await db.query.overrides.findMany({
+    where: and(eq(overrides.active, true), gte(overrides.startAt, now), lte(overrides.startAt, new Date(now.getTime() + 24 * 3600_000 + 10 * 60_000))),
+  });
+  let sent = 0;
+  for (const o of soon) {
+    const startsIn = new Date(o.startAt as Date).getTime() - now.getTime();
+    const win = windows.find((w) => startsIn <= w.ms && startsIn > w.ms - 10 * 60_000);
+    if (!win) continue;
+    const claim = await live().incr(`t:${o.tenantId}:evalert:${o.id}:${win.label}`, 48 * 3600);
+    if (claim !== 1) continue;
+    const targets = (o.targetDisplays as string[]) ?? [];
+    const rows = await db.query.devices.findMany({ where: eq(devices.tenantId, o.tenantId) });
+    const relevant = rows.filter((dv) => dv.kind === 'pi' && (targets.length === 0 || targets.includes(dv.displayId)));
+    if (relevant.length === 0) continue;
+    const lives = await getDeviceLiveMany(relevant.map((dv) => ({ tenantId: dv.tenantId, deviceId: dv.id, displayId: dv.displayId })));
+    const notReady = relevant.map((dv, i) => {
+      const lv = lives[i];
+      const online = agentStatus(lv?.lastSeen ?? null, now.getTime()) === 'online';
+      const missing = lv?.info.mediaMissing ?? [];
+      const reason = !online ? 'offline' : missing.length ? `missing ${missing.length} file${missing.length === 1 ? '' : 's'} (${missing.slice(0, 3).join(', ')})` : null;
+      return reason ? `${dv.name}: ${reason}` : null;
+    }).filter((x): x is string => x !== null);
+    if (notReady.length === 0) continue;
+    const { settings: s, name } = await tenantContext(o.tenantId);
+    const to = parseEmailList(s?.alertEmails);
+    if (to.length === 0) continue;
+    const when = new Date(o.startAt as Date).toLocaleString('en-US', { timeZone: s?.timezone || 'UTC', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    try {
+      await getResend().emails.send({
+        from: resolveFromAddress(s),
+        to,
+        subject: `Not ready for "${o.name}" (${win.label} away)`,
+        text: [
+          `"${o.name}" starts ${when}. These screens are not ready:`,
+          '',
+          ...notReady.map((l) => `  - ${l}`),
+          '',
+          'An offline Pi needs power and network; a Pi missing files is still downloading or cannot reach them.',
+          `${process.env.NEXT_PUBLIC_APP_URL ?? process.env.AUTH_URL ?? ''}/admin/displays`,
+          '',
+          `— ${name}`,
+        ].join('\n'),
+      });
+      sent++;
+    } catch (err) {
+      console.error('[fleet] pre-event alert failed', err);
+    }
+  }
+  return sent;
 }

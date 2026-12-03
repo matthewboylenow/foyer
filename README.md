@@ -329,6 +329,26 @@ runs as `nobody`, ships in the signed release, and Chromium is allowed to
 reach it from Foyer's origin by a managed policy the installer writes.
 Rollout: "Update Pi agent" (2.2.1) on each Pi.
 
+**Overrides.** Admin → Overrides puts other content on some screens for a
+while: chosen slides, a collection, or a web page, on all screens or some,
+at a priority (100 emergency, 75 important, 50 normal, 25 background), in
+a window ("from … until …", either end open) and optionally only on
+certain days and hours in the parish's time zone (Settings → Time zone).
+The highest priority wins; two overrides at the same priority may not
+overlap on the same screens (the save is refused and names the clash).
+Overrides are live, not staged: a save, "End now" or a delete reaches the
+screens within a minute, and when an override ends the usual content is
+back on its own. "Emergency notice" is one form: headline, details,
+how long; it is on every screen within a minute at priority 100. A
+display can also have **default content** that is a web page rather than
+the playlist (Displays → ⋯ → Show a web page by default; the Prayer Wall
+on Church Left); overrides still take precedence and it comes back when
+they end. A web page is also a slide type ("Web page") for use inside a
+playlist. The site must allow being framed by this app
+(Content-Security-Policy `frame-ancestors`). Before an override starts,
+the cron checks every Raspberry Pi it targets 24 h and 2 h ahead and emails
+the alert list if one is offline or still missing files.
+
 **Manifests and the pointer.** `t:<tenant>:pub` in the live store is the
 only thing that says which snapshot the screens are on; if it is ever lost
 it is rebuilt from the newest snapshot on the next request, and the hourly

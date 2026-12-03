@@ -6,6 +6,7 @@ import { PaletteEditor } from '@/components/admin/PaletteEditor';
 import { FontPairPicker } from '@/components/admin/FontPairPicker';
 import { EmailFromEditor } from '@/components/admin/EmailFromEditor';
 import { AlertSettingsEditor } from '@/components/admin/AlertSettingsEditor';
+import { TimezoneEditor } from '@/components/admin/TimezoneEditor';
 
 export default async function SettingsPage() {
   const tenant = await getCurrentTenant();
@@ -95,6 +96,17 @@ export default async function SettingsPage() {
               alertOfflineAfterMin: settings?.alertOfflineAfterMin ?? 10,
             }}
           />
+        </section>
+
+        {/* Time zone */}
+        <section className="rounded-xl border border-navy/10 bg-cream p-6 space-y-5">
+          <div>
+            <h2 className="font-serif text-lg font-semibold text-navy">Time zone</h2>
+            <p className="text-sm text-navy/55 mt-1">
+              Recurring overrides (&ldquo;every Tuesday 7 to 8:30 PM&rdquo;) and the times in alert emails use this.
+            </p>
+          </div>
+          <TimezoneEditor initial={settings?.timezone ?? 'UTC'} />
         </section>
 
         {/* Rotation */}

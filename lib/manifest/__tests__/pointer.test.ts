@@ -6,7 +6,7 @@ import { live } from '@/lib/live';
 
 const snapshots: Record<string, { id: string; tenantId: string; publishedAt: Date; publishedBy: string | null; reason: string; slides: unknown[] }> = {};
 const neonCalls: string[] = [];
-const settingsRow = { updatedAt: new Date('2026-12-01T00:00:00Z') };
+const settingsRow = { updatedAt: new Date('2026-12-01T00:00:00Z'), timezone: 'UTC' };
 // The mock resolves the where clause the way pointer.ts builds it: an
 // `eq(playlistSnapshots.id, X)` carries X as its only string param, an
 // `eq(playlistSnapshots.tenantId, T)` carries T. We look at the params.
@@ -34,6 +34,8 @@ vi.mock('@/lib/db/client', () => ({
         },
       },
       settings: { findFirst: async () => { neonCalls.push('settings'); return settingsRow; } },
+      overrides: { findMany: async () => [] },
+      slides: { findMany: async () => [] },
     },
   },
 }));
@@ -82,7 +84,10 @@ describe('publication pointer', () => {
     expect(versionOf(versionDocFor({ ...display, id: '22222222-2222-4222-8222-222222222222' }, pub, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, settingsUpdatedAt: 'b' }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, snapshotId: 's2' }, new Date()))).not.toBe(base);
-    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ schema: MANIFEST_SCHEMA, snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0, quiet: quietSpec() }));
+    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ schema: MANIFEST_SCHEMA, overrides: '', defaultContent: '', snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0, quiet: quietSpec() }));
+    // Overrides and a display's default web page are inputs too.
+    expect(versionOf(versionDocFor(display, { ...pub, overridesVersion: 'o1' }, new Date()))).not.toBe(base);
+    expect(versionOf(versionDocFor({ ...display, defaultContent: { kind: 'url', url: 'https://x' } }, pub, new Date()))).not.toBe(base);
     // The builder's output shape and the quiet-hours policy are inputs too.
     expect(versionOf({ ...versionDocFor(display, pub, new Date()), schema: MANIFEST_SCHEMA + 1 })).not.toBe(base);
     expect(versionOf({ ...versionDocFor(display, pub, new Date()), quiet: '22-7' })).not.toBe(base);

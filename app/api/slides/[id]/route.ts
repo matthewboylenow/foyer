@@ -6,6 +6,7 @@ import { logAudit } from '@/lib/auth/session';
 import { getCurrentTenant } from '@/lib/tenant';
 import { diffObjects } from '@/lib/diff';
 import { publishPlaylist } from '@/lib/publish';
+import { touchPubOverrides } from '@/lib/manifest/pointer';
 
 export async function GET(
   _req: Request,
@@ -126,6 +127,9 @@ export async function PATCH(
     await publishPlaylist(tenant.id, session?.user?.email ?? null, 'takeover');
   }
 
+  // An override may be showing this slide right now (overrides read live
+  // rows); the pointer touch moves the version only if one does.
+  if (tenant) await touchPubOverrides(tenant.id).catch(() => {});
   return Response.json(updated);
 }
 

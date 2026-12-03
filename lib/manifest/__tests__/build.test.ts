@@ -5,7 +5,7 @@ import { setLiveStore, live } from '@/lib/live';
 const DISPLAY = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
 const neonCalls: string[] = [];
-const state: { display: Record<string, unknown> | null; snap: Record<string, unknown> | null } = { display: null, snap: null };
+const state: { display: Record<string, unknown> | null; snap: Record<string, unknown> | null; overrides: Record<string, unknown>[]; liveSlides: Record<string, unknown>[] } = { display: null, snap: null, overrides: [], liveSlides: [] };
 
 vi.mock('@/lib/db/client', () => ({
   db: {
@@ -15,9 +15,11 @@ vi.mock('@/lib/db/client', () => ({
       settings: {
         findFirst: async () => {
           neonCalls.push('settings');
-          return { tenantId: 't', logoMediaId: 'm-logo', primaryColor: '#123456', accentColor: '#654321', creamColor: '#FFFFF0', goldColor: '#D4AF37', fontPair: 'classic-sans' };
+          return { tenantId: 't', logoMediaId: 'm-logo', primaryColor: '#123456', accentColor: '#654321', creamColor: '#FFFFF0', goldColor: '#D4AF37', fontPair: 'classic-sans', timezone: 'America/New_York' };
         },
       },
+      overrides: { findMany: async () => { neonCalls.push('overrides'); return state.overrides; } },
+      slides: { findMany: async () => { neonCalls.push('slides'); return state.liveSlides; } },
       media: {
         findMany: async () => {
           neonCalls.push('media');
@@ -46,7 +48,9 @@ describe('manifest builder', () => {
   beforeEach(() => {
     setLiveStore(new MemoryStore());
     neonCalls.length = 0;
-    state.display = { id: DISPLAY, tenantId: 't', orientation: 'portrait', active: true };
+    state.display = { id: DISPLAY, tenantId: 't', orientation: 'portrait', active: true, defaultContent: null };
+    state.overrides = [];
+    state.liveSlides = [];
     state.snap = {
       id: 'snap', tenantId: 't', publishedAt: new Date('2026-12-01T00:00:00Z'),
       slides: [
@@ -59,7 +63,7 @@ describe('manifest builder', () => {
     };
   });
 
-  const doc = (over: Record<string, unknown> = {}) => ({ snapshotId: 'snap', displayId: DISPLAY, orientation: 'portrait' as const, active: true, settingsUpdatedAt: 's', boundary: 0, schema: MANIFEST_SCHEMA, quiet: quietSpec(), ...over });
+  const doc = (over: Record<string, unknown> = {}) => ({ snapshotId: 'snap', displayId: DISPLAY, orientation: 'portrait' as const, active: true, settingsUpdatedAt: 's', boundary: 0, schema: MANIFEST_SCHEMA, quiet: quietSpec(), overrides: '', defaultContent: '', ...over });
 
   it('filters by target, activity and schedule at the boundary; resolves media; lists upcoming', async () => {
     const m = await buildManifestFromNeon(doc());
@@ -117,6 +121,41 @@ describe('manifest builder', () => {
     const m = await buildManifestFromNeon(doc({ quiet: '22-7' }));
     expect(m!.quietHours).toMatchObject({ from: 22, to: 7 });
     expect((await buildManifestFromNeon(doc({ quiet: '' })))!.quietHours).toBeNull();
+  });
+
+  it('an override in effect replaces the playlist with its slides, in the chosen order, from live rows', async () => {
+    state.liveSlides = [slide({ id: 'live-2', title: 'Second' }), slide({ id: 'live-1', title: 'First', content: { headline: 'hi', bgImageMediaId: 'm-bg' } })];
+    state.overrides = [{ id: 'o1', tenantId: 't', name: 'Mission', kind: 'slides', content: { kind: 'slides', slideIds: ['live-1', 'live-2'] }, targetDisplays: [], priority: 50, startAt: null, endAt: new Date('2026-12-31T00:00:00Z'), recurrence: null, active: true, endedAt: null, createdAt: new Date('2026-12-01T00:00:00Z') }];
+    const m = await buildManifestFromNeon(doc({ boundary: new Date('2026-12-10T00:00:00Z').getTime() }));
+    expect(m!.slides.map((s) => s.id)).toEqual(['live-1', 'live-2']);
+    expect(m!.override).toEqual({ id: 'o1', name: 'Mission', priority: 50, endsAt: '2026-12-31T00:00:00.000Z' });
+    expect(m!.media.map((x) => x.url)).toContain('/media/bg.jpg');
+    // A recurring override only applies inside its hours (Tuesday 19:00–20:30 New York).
+    state.overrides = [{ ...state.overrides[0], recurrence: { days: [2], start: '19:00', end: '20:30' } }];
+    const inside = await buildManifestFromNeon(doc({ boundary: new Date('2026-12-09T00:00:00Z').getTime() })); // Tue 19:00 EST
+    expect(inside!.override?.id).toBe('o1');
+    const outside = await buildManifestFromNeon(doc({ boundary: new Date('2026-12-09T02:00:00Z').getTime() })); // Tue 21:00 EST
+    expect(outside!.override).toBeNull();
+    expect(outside!.slides.map((s) => s.id)).toEqual(['a', 'e']);
+  });
+
+  it('a web-page override, and a display whose default content is a web page', async () => {
+    state.overrides = [{ id: 'o2', tenantId: 't', name: 'Adoration', kind: 'url', content: { kind: 'url', url: 'https://prayer.example/wall', refreshMin: 15 }, targetDisplays: [DISPLAY], priority: 60, startAt: null, endAt: null, recurrence: null, active: true, endedAt: null, createdAt: new Date() }];
+    const m = await buildManifestFromNeon(doc());
+    expect(m!.slides).toHaveLength(1);
+    expect(m!.slides[0].templateType).toBe('external_url');
+    expect(m!.slides[0].content).toEqual({ templateType: 'external_url', url: 'https://prayer.example/wall', refreshMin: 15 });
+    expect(m!.override?.endsAt).toBeNull();
+    state.overrides = [];
+    state.display = { ...state.display!, defaultContent: { kind: 'url', url: 'https://prayer.example/wall' } };
+    const d = await buildManifestFromNeon(doc({ defaultContent: JSON.stringify({ kind: 'url', url: 'https://prayer.example/wall' }) }));
+    expect(d!.defaultKind).toBe('url');
+    expect(d!.slides.map((s) => s.templateType)).toEqual(['external_url']);
+    expect(d!.override).toBeNull();
+    // Another display is untouched by a targeted override.
+    state.overrides = [{ id: 'o3', tenantId: 't', name: 'Elsewhere', kind: 'url', content: { kind: 'url', url: 'https://x.example' }, targetDisplays: ['22222222-2222-4222-8222-222222222222'], priority: 60, startAt: null, endAt: null, recurrence: null, active: true, endedAt: null, createdAt: new Date() }];
+    state.display = { ...state.display!, defaultContent: null };
+    expect((await buildManifestFromNeon(doc()))!.override).toBeNull();
   });
 
   it('a tampered version document is not served under a version it does not hash to', async () => {

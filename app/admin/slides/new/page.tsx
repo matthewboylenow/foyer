@@ -16,6 +16,7 @@ const TEMPLATE_COLORS: Record<TemplateKey, { bg: string; fg: string }> = {
   sanctuary_candle: { bg: '#0B0D12', fg: '#D4AF37' },
   app_promo: { bg: '#16264E', fg: '#FAF9F7' },
   poster: { bg: '#0B0D12', fg: '#D4AF37' },
+  external_url: { bg: '#1F346D', fg: '#FAF9F7' },
 };
 
 export default function NewSlidePage() {

@@ -1,6 +1,7 @@
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, inArray, or } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { playlistSnapshots, settings } from '@/lib/db/schema';
+import { overrides, playlistSnapshots, settings, slides } from '@/lib/db/schema';
+import { overrideBoundaries, overridesFingerprint } from '@/lib/overrides/schedule';
 import { live } from '@/lib/live';
 import { sha256Hex } from './sha256';
 
@@ -34,6 +35,10 @@ export interface PubRecord {
   settingsUpdatedAt: string;
   /** Epoch ms of every dated slide start/end in the snapshot, sorted ascending. */
   boundaries: number[];
+  /** Fingerprint of the tenant's overrides (lib/overrides/schedule.ts); '' when none. */
+  overridesVersion?: string;
+  /** The tenant's IANA time zone at the time the record was built. */
+  timezone?: string;
 }
 
 /**
@@ -41,7 +46,7 @@ export interface PubRecord {
  * one, a fix in how slides are resolved). The manifest URL is immutable
  * and cached for a year, so the bytes may only change when the URL does.
  */
-export const MANIFEST_SCHEMA = 2;
+export const MANIFEST_SCHEMA = 3;
 
 /** The quiet-hours policy ships inside the manifest, so its spec is an
  *  input to the version. Read from the environment until it moves to settings. */
@@ -61,6 +66,10 @@ export interface VersionDoc {
   schema: number;
   /** quietSpec() at the time of hashing. */
   quiet: string;
+  /** PubRecord.overridesVersion. */
+  overrides: string;
+  /** The display's default content (canonical JSON) or ''. */
+  defaultContent: string;
 }
 
 const HISTORY_MAX = 10;
@@ -98,11 +107,13 @@ export function nextBoundaryAfter(pub: Pick<PubRecord, 'boundaries'>, now: Date)
 }
 
 export function versionDocFor(
-  display: { id: string; orientation: string; active: boolean },
+  display: { id: string; orientation: string; active: boolean; defaultContent?: unknown },
   pub: PubRecord,
   now: Date,
 ): VersionDoc {
   return {
+    overrides: pub.overridesVersion ?? '',
+    defaultContent: display.defaultContent ? JSON.stringify(display.defaultContent) : '',
     snapshotId: pub.snapshotId,
     displayId: display.id,
     orientation: display.orientation === 'landscape' ? 'landscape' : 'portrait',
@@ -118,6 +129,8 @@ export function versionDocFor(
 export function canonicalDoc(doc: VersionDoc): string {
   return JSON.stringify({
     schema: doc.schema,
+    overrides: doc.overrides,
+    defaultContent: doc.defaultContent,
     snapshotId: doc.snapshotId,
     displayId: doc.displayId,
     orientation: doc.orientation,
@@ -159,15 +172,44 @@ export async function buildPubRecord(tenantId: string, snapshotId?: string): Pro
     ? await db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.id, snapshotId) })
     : await db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.tenantId, tenantId), orderBy: [desc(playlistSnapshots.publishedAt)] });
   if (!snap || snap.tenantId !== tenantId) return null;
-  const s = await db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { updatedAt: true } });
+  const [s, ov] = await Promise.all([
+    db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { updatedAt: true, timezone: true } }),
+    db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId) }),
+  ]);
+  const zone = s?.timezone || 'UTC';
+  const live = ov.filter((o) => o.active);
+  // Slide overrides read live slide rows, so those rows are inputs too.
+  const slideIds = live.flatMap((o) => (o.content.kind === 'slides' ? o.content.slideIds : []));
+  const collectionIds = live.flatMap((o) => (o.content.kind === 'collection' ? [o.content.collectionId] : []));
+  const refs = slideIds.length || collectionIds.length
+    ? await db.query.slides.findMany({
+        where: or(slideIds.length ? inArray(slides.id, slideIds) : undefined, collectionIds.length ? inArray(slides.collectionId, collectionIds) : undefined),
+        columns: { id: true, updatedAt: true, active: true },
+      })
+    : [];
+  const fingerprint = [overridesFingerprint(live), ...refs.map((r) => `s:${r.id}:${new Date(r.updatedAt).getTime()}:${r.active ? 1 : 0}`).sort()].join('|');
   return {
     snapshotId: snap.id,
     publishedAt: new Date(snap.publishedAt).toISOString(),
     publishedBy: snap.publishedBy,
     reason: snap.reason,
     settingsUpdatedAt: s?.updatedAt ? new Date(s.updatedAt).toISOString() : '',
-    boundaries: boundariesOf(snap.slides),
+    boundaries: [...new Set([...boundariesOf(snap.slides), ...overrideBoundaries(live, zone, new Date())])].sort((a, b) => a - b),
+    overridesVersion: live.length ? fingerprint : '',
+    timezone: zone,
   };
+}
+
+/**
+ * Overrides changed (saved, ended, deleted): rebuild the record for the
+ * current snapshot so the fingerprint and boundaries move and every
+ * display's version with them. Overrides are live, not staged.
+ */
+export async function touchPubOverrides(tenantId: string): Promise<void> {
+  const cur = await getPubRecord(tenantId);
+  const fresh = await buildPubRecord(tenantId, cur?.snapshotId);
+  if (!fresh) return;
+  await live().set(pubKey(tenantId), JSON.stringify(fresh));
 }
 
 /** Write the pointer (last step of a publish). Pushes the previous record
@@ -222,6 +264,13 @@ export async function repairPubRecord(tenantId: string): Promise<'ok' | 'rebuilt
   const neonSettings = s?.updatedAt ? new Date(s.updatedAt).toISOString() : '';
   if (neonSettings && neonSettings > cur.settingsUpdatedAt) {
     await live().set(pubKey(tenantId), JSON.stringify({ ...cur, settingsUpdatedAt: neonSettings }));
+    return 'settings';
+  }
+  // Overrides: a lost touch, or a recurring rule whose 90-day horizon has
+  // moved on, shows up as a different fingerprint or boundary list.
+  const fresh = await buildPubRecord(tenantId, cur.snapshotId);
+  if (fresh && (fresh.overridesVersion !== (cur.overridesVersion ?? '') || fresh.boundaries.join() !== cur.boundaries.join())) {
+    await live().set(pubKey(tenantId), JSON.stringify({ ...cur, overridesVersion: fresh.overridesVersion, boundaries: fresh.boundaries, timezone: fresh.timezone }));
     return 'settings';
   }
   return 'ok';

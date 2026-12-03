@@ -1,6 +1,8 @@
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { displays, media, playlistSnapshots, settings } from '@/lib/db/schema';
+import { displays, media, overrides, playlistSnapshots, settings, slides as slidesTable } from '@/lib/db/schema';
+import type { DisplayDefaultContent, Override } from '@/lib/db/schema';
+import { activeOverrideFor } from '@/lib/overrides/schedule';
 import type { SlideContent, SlideOrientation, SnapshotSlide } from '@/lib/db/schema';
 import type { EligibleSlide } from '@/lib/db/queries';
 import { live } from '@/lib/live';
@@ -43,6 +45,10 @@ export interface Manifest {
   /** Every media URL the slides (current and upcoming) reference, with the
    *  content hash and size when known (a Pi stores files by hash). */
   media: { url: string; sha256?: string; bytes?: number; ext?: string }[];
+  /** The override in effect for this version, if any (for the dashboard). */
+  override: { id: string; name: string; priority: number; endsAt: string | null } | null;
+  /** What the display shows when no override applies. */
+  defaultKind: 'playlist' | 'url';
 }
 
 const MANIFEST_TTL_SEC = 30 * 24 * 3600;
@@ -76,7 +82,11 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
     db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.id, doc.snapshotId) }),
   ]);
   if (!display || !snap || snap.tenantId !== display.tenantId) return null;
-  const tenantSettings = await db.query.settings.findFirst({ where: eq(settings.tenantId, display.tenantId) });
+  const [tenantSettings, allOverrides] = await Promise.all([
+    db.query.settings.findFirst({ where: eq(settings.tenantId, display.tenantId) }),
+    db.query.overrides.findMany({ where: and(eq(overrides.tenantId, display.tenantId), eq(overrides.active, true)) }),
+  ]);
+  const zone = tenantSettings?.timezone || 'UTC';
 
   // "Now" for schedule purposes is the instant just after the version's
   // boundary: the eligible set is constant between two boundaries, so this
@@ -84,8 +94,7 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
   const at = new Date((doc.boundary || new Date(snap.publishedAt).getTime()) + 1);
   const orientation = doc.orientation;
 
-  type Picked = SnapshotSlide & { _effective: SlideContent };
-  const current: Picked[] = [];
+  let current: Picked[] = [];
   const upcoming: Picked[] = [];
   if (doc.active) {
     for (const s of snap.slides) {
@@ -100,7 +109,19 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
   }
   // Takeover: while any eligible slide is marked priority, only priority slides play.
   const takeover = current.filter((s) => s.priority);
-  const playing = takeover.length > 0 ? takeover : current;
+  let playing = takeover.length > 0 ? takeover : current;
+
+  // An override in effect replaces the playlist; otherwise a display whose
+  // default content is a web page shows that page.
+  const override = doc.active ? activeOverrideFor(allOverrides, display.id, zone, at) : null;
+  const defaultContent = (display.defaultContent ?? null) as DisplayDefaultContent | null;
+  let overrideMeta: Manifest['override'] = null;
+  if (override) {
+    playing = await overrideSlides(override, display.tenantId, orientation, at);
+    overrideMeta = { id: override.id, name: override.name, priority: override.priority, endsAt: overrideEndsAt(override, at) };
+  } else if (defaultContent?.kind === 'url' && doc.active) {
+    playing = [urlSlide(`default:${display.id}`, 'Web page', defaultContent.url, defaultContent.refreshMin, at)];
+  }
 
   const mediaIds = new Set<string>();
   if (tenantSettings?.logoMediaId) mediaIds.add(tenantSettings.logoMediaId);
@@ -165,7 +186,62 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
       const h = hashByUrl.get(url);
       return h ? { url, sha256: h.sha256, bytes: h.bytes, ext: extOf(url) } : { url };
     }),
+    override: overrideMeta,
+    defaultKind: defaultContent?.kind === 'url' ? 'url' : 'playlist',
   };
+}
+
+type Picked = SnapshotSlide & { _effective: SlideContent };
+
+/** A synthetic slide carrying a web page (external_url template). */
+function urlSlide(id: string, title: string, url: string, refreshMin: number | undefined, at: Date): Picked {
+  const content: SlideContent = { templateType: 'external_url', url, refreshMin };
+  const iso = at.toISOString();
+  return {
+    id, tenantId: '', templateType: 'external_url', title, content, contentLandscape: content,
+    scheduleType: 'evergreen', startAt: null, endAt: null, targetDisplays: [], active: true, weight: 1,
+    durationOverrideSec: 3600, priority: false, pin: null, displayOrder: 0, collectionId: null,
+    createdAt: iso, updatedAt: iso, createdBy: null, updatedBy: null, sourceId: null,
+    _effective: content,
+  } as unknown as Picked;
+}
+
+/** The slides an override puts on screen: its chosen slides (in the order
+ *  chosen), every active slide of its collection, or one web page. Slide
+ *  overrides read the live slide rows, not the snapshot: an override is
+ *  immediate by design and its slides may be newer than the last publish. */
+async function overrideSlides(o: Override, tenantId: string, orientation: SlideOrientation, at: Date): Promise<Picked[]> {
+  const c = o.content;
+  if (c.kind === 'url') return [urlSlide(`override:${o.id}`, o.name, c.url, c.refreshMin, at)];
+  const rows = c.kind === 'slides'
+    ? (c.slideIds.length ? await db.query.slides.findMany({ where: and(eq(slidesTable.tenantId, tenantId), inArray(slidesTable.id, c.slideIds)) }) : [])
+    : await db.query.slides.findMany({ where: and(eq(slidesTable.tenantId, tenantId), eq(slidesTable.collectionId, c.collectionId)) });
+  const order = c.kind === 'slides' ? new Map(c.slideIds.map((id, i) => [id, i])) : null;
+  const out: Picked[] = [];
+  for (const s of rows) {
+    if (!s.active) continue;
+    const effective = pickContent(s, orientation);
+    if (!effective) continue;
+    const snapLike = {
+      ...s,
+      startAt: s.startAt ? new Date(s.startAt).toISOString() : null,
+      endAt: s.endAt ? new Date(s.endAt).toISOString() : null,
+      createdAt: new Date(s.createdAt).toISOString(),
+      updatedAt: new Date(s.updatedAt).toISOString(),
+    } as unknown as SnapshotSlide;
+    out.push({ ...snapLike, _effective: effective });
+  }
+  if (order) out.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  return out;
+}
+
+/** When the override stops applying after `at` (null = until ended by hand). */
+function overrideEndsAt(o: Override, at: Date): string | null {
+  if (o.endedAt) return new Date(o.endedAt).toISOString();
+  if (!o.recurrence) return o.endAt ? new Date(o.endAt).toISOString() : null;
+  // Recurring: the end of the occurrence that contains `at` is a boundary
+  // the player reaches on its own; the dashboard just shows "recurring".
+  return o.endAt ? new Date(o.endAt).toISOString() : null;
 }
 
 /** Remember the version document so a manifest can be rebuilt anywhere. */

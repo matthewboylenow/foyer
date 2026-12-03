@@ -38,6 +38,15 @@ export async function PATCH(req: Request) {
     const n = Number(body.alertOfflineAfterMin);
     if (Number.isFinite(n)) update.alertOfflineAfterMin = Math.min(1440, Math.max(5, Math.round(n)));
   }
+  // Per-tenant time zone (IANA), for recurring schedules and dates.
+  if ('timezone' in body && typeof body.timezone === 'string') {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: body.timezone });
+      update.timezone = body.timezone;
+    } catch {
+      return Response.json({ error: 'Unknown time zone' }, { status: 400 });
+    }
+  }
   // Per-tenant slide font pair. Validate against the curated list so an
   // attacker can't smuggle a third-party CSS URL into the picker.
   if ('fontPair' in body && typeof body.fontPair === 'string') {
