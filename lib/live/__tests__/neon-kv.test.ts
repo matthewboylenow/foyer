@@ -42,6 +42,10 @@ describe('NeonKvStore against the real driver shape', () => {
     expect(await store.get('k')).toBe('{"a":1}');
     responses.push({ fields: [jsonbField('value')], rows: [{ value: '"v1"' }] });
     expect(await store.get('k')).toBe('v1');
+    // A cached() value is JSON inside the string: the quotes must survive,
+    // because the reader JSON.parses them back.
+    responses.push({ fields: [jsonbField('value')], rows: [{ value: JSON.stringify(JSON.stringify('v1')) }] });
+    expect(await store.get('k')).toBe('"v1"');
     responses.push({ fields: [jsonbField('value')], rows: [] });
     expect(await store.get('k')).toBeNull();
   });

@@ -50,16 +50,20 @@ import { WRITE_BUDGET_MS } from '@/lib/live/neon-kv';
  */
 /**
  * The version is cached in the live store for VERSION_CACHE_SEC per
- * display, so every heartbeat in that window shares one Neon query
- * instead of running its own. Publishing drops the cache for the tenant's
- * displays. (The versioned-manifest work in PR 3 replaces this with a
- * pointer that needs no Neon at all.)
+ * tenant and orientation, so every heartbeat in that window shares one
+ * Neon query instead of running its own. Publishing drops it. This is the
+ * one routine Neon query left (about one a minute per tenant by day), and
+ * it keeps Neon's compute awake; the versioned-manifest work in PR 3
+ * replaces it with a pointer that needs no Neon at all.
  */
 const VERSION_CACHE_SEC = 60;
 
 export async function invalidateVersionCache(tenantId: string): Promise<void> {
-  const rows = await db.query.displays.findMany({ where: eq(displays.tenantId, tenantId), columns: { id: true } });
-  await Promise.all(rows.map((d) => uncache(tenantId, versionCacheName(d.id))));
+  await Promise.all(
+    (['portrait', 'landscape'] as const).flatMap((orientation) =>
+      [true, false].map((active) => uncache(tenantId, versionCacheName({ orientation, active }))),
+    ),
+  );
 }
 
 /** `preRead`: the cache value if the caller already fetched it in an
@@ -67,7 +71,7 @@ export async function invalidateVersionCache(tenantId: string): Promise<void> {
 export async function computePlaylistVersion(displayId: string, preRead?: string | null): Promise<string | null> {
   const display = await getDisplayCached(displayId);
   if (!display) return null;
-  return cached(display.tenantId, versionCacheName(displayId), VERSION_CACHE_SEC, () => computePlaylistVersionUncached(displayId), preRead);
+  return cached(display.tenantId, versionCacheName(display), VERSION_CACHE_SEC, () => computePlaylistVersionUncached(displayId), preRead);
 }
 
 // ─── Display row cache ───────────────────────────────────────────────────────

@@ -60,7 +60,7 @@ export async function POST(
 
   let r;
   try {
-    r = await heartbeat(scope, { slideId, viewport }, now);
+    r = await heartbeat(scope, { slideId, viewport }, display, now);
   } catch (err) {
     // Store unreachable and the breaker not yet open: answer softly so the
     // player keeps its playlist and tries again next minute.

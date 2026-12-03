@@ -28,6 +28,7 @@ let t = 1_700_000_000_000;
 const clock = () => t;
 const scope = { tenantId: 'tenant-a', id: 'disp-1' };
 const other = { tenantId: 'tenant-b', id: 'disp-1' };
+const disp = { orientation: 'portrait', active: true };
 
 describe('MemoryStore', () => {
   let store: MemoryStore;
@@ -73,37 +74,37 @@ describe('live state helpers', () => {
 
   it('heartbeat keeps slideSince until the slide changes', async () => {
     const now = new Date(t);
-    const first = await heartbeat(scope, { slideId: 's1', viewport: { w: 1080, h: 1920, dpr: 1 } }, now);
+    const first = await heartbeat(scope, { slideId: 's1', viewport: { w: 1080, h: 1920, dpr: 1 } }, disp, now);
     expect(first.prev).toBeNull();
     t += 60_000;
-    const second = await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    const second = await heartbeat(scope, { slideId: 's1', viewport: null }, disp, new Date(t));
     expect(second.prev?.slideId).toBe('s1');
     let live = await getPlayerLive(scope);
     expect(live?.slideSince?.getTime()).toBe(now.getTime());
     expect(live?.lastBeat.getTime()).toBe(t);
     expect(live?.viewport).toEqual({ w: 1080, h: 1920, dpr: 1 });
     t += 60_000;
-    await heartbeat(scope, { slideId: 's2', viewport: null }, new Date(t));
+    await heartbeat(scope, { slideId: 's2', viewport: null }, disp, new Date(t));
     live = await getPlayerLive(scope);
     expect(live?.slideId).toBe('s2');
     expect(live?.slideSince?.getTime()).toBe(t);
   });
 
   it('heartbeat refuses beats closer than twelve seconds and reads the version cache and offline flag', async () => {
-    await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    await heartbeat(scope, { slideId: 's1', viewport: null }, disp, new Date(t));
     t += 5_000;
-    expect((await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t))).limited).toBe(true);
+    expect((await heartbeat(scope, { slideId: 's1', viewport: null }, disp, new Date(t))).limited).toBe(true);
     t += 10_000;
-    await cached('tenant-a', 'version:disp-1', 60, async () => 'v9');
+    await cached('tenant-a', 'version:portrait:on', 60, async () => 'v9');
     await setOfflineFlag(scope, new Date(t - 600_000));
-    const r = await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    const r = await heartbeat(scope, { slideId: 's1', viewport: null }, disp, new Date(t));
     expect(r.limited).toBe(false);
     expect(r.cachedVersion).toBe('v9');
     expect(r.offlineSince?.getTime()).toBe(t - 600_000);
   });
 
   it('keys are tenant-scoped: same display id under another tenant is separate', async () => {
-    await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    await heartbeat(scope, { slideId: 's1', viewport: null }, disp, new Date(t));
     expect(await getPlayerLive(other)).toBeNull();
     expect(await getPlayerLiveMany([scope, other])).toMatchObject([{ slideId: 's1' }, null]);
   });
@@ -119,8 +120,16 @@ describe('live state helpers', () => {
     expect((await checkin(scope, {}, new Date(t))).limited).toBe(true);
   });
 
+  it('live hashes expire a day after the last beat', async () => {
+    await heartbeat(scope, { slideId: 's1', viewport: null }, disp, new Date(t));
+    await checkin(scope, { hostname: 'pi' }, new Date(t));
+    t += 24 * 3600_000 + 1;
+    expect(await getPlayerLive(scope)).toBeNull();
+    expect(await getAgentLive(scope)).toBeNull();
+  });
+
   it('forgetDisplay drops every live key', async () => {
-    await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    await heartbeat(scope, { slideId: 's1', viewport: null }, disp, new Date(t));
     await checkin(scope, { hostname: 'pi' }, new Date(t));
     await forgetDisplay(scope);
     expect(await getPlayerLive(scope)).toBeNull();

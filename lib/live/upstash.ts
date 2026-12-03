@@ -37,7 +37,7 @@ function str(v: unknown): string | null {
 /**
  * One command per heartbeat. KEYS: live hash, reload key, then any keys to
  * GET. ARGV: now, min interval ms, slideId ('' = none), viewport json ('' =
- * keep). Returns [limited, prevPairs, reload, gets].
+ * keep), ttl seconds. Returns [limited, prevPairs, reload, gets].
  */
 const BEAT_SCRIPT = `
 local prev = redis.call('HGETALL', KEYS[1])
@@ -60,14 +60,15 @@ if (ARGV[3] ~= '' and ARGV[3] ~= prevSlide) or not prevSince then
 end
 if ARGV[4] ~= '' then fields[#fields+1] = 'viewport'; fields[#fields+1] = ARGV[4] end
 redis.call('HSET', KEYS[1], unpack(fields))
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]))
 local reload = redis.call('GETDEL', KEYS[2])
 return {0, prev, reload and 1 or 0, gets}
 `;
 
 /**
  * One command per agent check-in. KEYS: agent hash, command key, then keys
- * to GET. ARGV: now, min interval ms, info json. Returns [limited, first,
- * command, gets].
+ * to GET. ARGV: now, min interval ms, info json, ttl seconds. Returns
+ * [limited, first, command, gets].
  */
 const CHECKIN_SCRIPT = `
 local prev = redis.call('HGETALL', KEYS[1])
@@ -82,6 +83,7 @@ if prevSeen and (now - prevSeen) < tonumber(ARGV[2]) then
   return {1, 0, false, gets}
 end
 redis.call('HSET', KEYS[1], 'lastSeen', ARGV[1], 'info', ARGV[3])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
 local cmd = redis.call('GETDEL', KEYS[2])
 return {0, (#prev == 0) and 1 or 0, cmd, gets}
 `;
@@ -153,7 +155,7 @@ export class UpstashStore implements LiveStore {
     const r = (await this.redis.eval(
       BEAT_SCRIPT,
       [req.liveKey, req.reloadKey, ...req.getKeys],
-      [String(req.now), String(req.minIntervalMs), req.slideId ?? '', req.viewport ?? ''],
+      [String(req.now), String(req.minIntervalMs), req.slideId ?? '', req.viewport ?? '', String(req.ttlSec)],
     )) as unknown[];
     const [limited, prev, reload, gets] = r;
     return {
@@ -167,7 +169,7 @@ export class UpstashStore implements LiveStore {
     const r = (await this.redis.eval(
       CHECKIN_SCRIPT,
       [req.agentKey, req.cmdKey, ...req.getKeys],
-      [String(req.now), String(req.minIntervalMs), req.info],
+      [String(req.now), String(req.minIntervalMs), req.info, String(req.ttlSec)],
     )) as unknown[];
     const [limited, first, command, gets] = r;
     return {

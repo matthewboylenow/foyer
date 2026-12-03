@@ -63,9 +63,15 @@ function parseLive(h: Record<string, string> | null): PlayerLive | null {
   };
 }
 
-/** Keys the heartbeat reads in the same round trip as it writes. */
-export function versionCacheName(displayId: string): string {
-  return `version:${displayId}`;
+/**
+ * The playlist version depends on the tenant's slides and settings and on
+ * the display's orientation and active flag, not on the display id, so
+ * every screen with the same orientation shares one cached value and one
+ * Neon query a minute per tenant. (PR 3 replaces this with a pointer that
+ * needs no Neon at all.)
+ */
+export function versionCacheName(display: { orientation: string; active: boolean }): string {
+  return `version:${display.orientation}:${display.active ? 'on' : 'off'}`;
 }
 
 export interface HeartbeatResult {
@@ -92,16 +98,18 @@ export const MIN_BEAT_INTERVAL_MS = 12_000;
 export async function heartbeat(
   scope: Scope,
   beat: { slideId: string | null; viewport: DisplayViewport | null },
+  display: { orientation: string; active: boolean },
   now = new Date(),
 ): Promise<HeartbeatResult> {
   const r = await live().beat({
     liveKey: k.live(scope),
     reloadKey: k.reload(scope),
-    getKeys: [k.cache(scope.tenantId, versionCacheName(scope.id)), k.offline(scope)],
+    getKeys: [k.cache(scope.tenantId, versionCacheName(display)), k.offline(scope)],
     now: now.getTime(),
     slideId: beat.slideId,
     viewport: beat.viewport ? JSON.stringify(beat.viewport) : null,
     minIntervalMs: MIN_BEAT_INTERVAL_MS,
+    ttlSec: DAY,
   });
   const [versionJson, offline] = r.gets;
   let cachedVersion: string | null = null;
@@ -167,6 +175,7 @@ export async function checkin(scope: Scope, info: AgentInfo, now = new Date()): 
     now: now.getTime(),
     info: JSON.stringify(info),
     minIntervalMs: MIN_BEAT_INTERVAL_MS,
+    ttlSec: DAY,
   });
   let command: QueuedCommand | null = null;
   if (r.command) {

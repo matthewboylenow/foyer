@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { invalidateDisplayCache } from '@/lib/fleet';
+import { invalidateDisplayCache, invalidateVersionCache } from '@/lib/fleet';
 import { forgetDisplay, uncache } from '@/lib/live/state';
 import { displays } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
@@ -36,7 +36,7 @@ export async function PATCH(
 
   const [updated] = await db.update(displays).set(update).where(eq(displays.id, id)).returning();
   if (!updated) return Response.json({ error: 'Not found' }, { status: 404 });
-  await Promise.all([invalidateDisplayCache(id), uncache('global', 'displays:active'), uncache(updated.tenantId, `version:${id}`)]);
+  await Promise.all([invalidateDisplayCache(id), uncache('global', 'displays:active'), invalidateVersionCache(updated.tenantId)]);
   return Response.json(updated);
 }
 

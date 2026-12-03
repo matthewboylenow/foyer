@@ -22,16 +22,12 @@ export const WRITE_BUDGET_MS = 5 * 60_000;
 
 type Row = { key?: string; value: unknown };
 
+/** The driver has already parsed the jsonb: a stored string arrives as
+ *  that string, quotes and all if the string itself was JSON. Never
+ *  unwrap it again (a cached version is `"abc"` with the quotes, and the
+ *  reader expects exactly that). */
 function asString(v: unknown): string | null {
   if (v === null || v === undefined) return null;
-  // Defensive: if a driver ever hands back jsonb as text, unwrap it.
-  if (typeof v === 'string' && v.length > 1 && v.startsWith('"') && v.endsWith('"')) {
-    try {
-      return String(JSON.parse(v));
-    } catch {
-      return v;
-    }
-  }
   return typeof v === 'string' ? v : String(v);
 }
 
@@ -141,7 +137,7 @@ export class NeonKvStore implements LiveStore {
     const prev = await this.hgetall(req.liveKey);
     const gets = await this.mget(req.getKeys);
     if (beatLimited(prev, req)) return { limited: true, prev, reload: false, gets };
-    await this.hset(req.liveKey, beatFields(prev, req));
+    await this.hset(req.liveKey, beatFields(prev, req), req.ttlSec);
     const reload = (await this.getdel(req.reloadKey)) !== null;
     return { limited: false, prev, reload, gets };
   }
@@ -150,7 +146,7 @@ export class NeonKvStore implements LiveStore {
     const gets = await this.mget(req.getKeys);
     const last = Number(prev?.lastSeen);
     if (Number.isFinite(last) && req.now - last < req.minIntervalMs) return { limited: true, first: false, command: null, gets };
-    await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info });
+    await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
     const command = await this.getdel(req.cmdKey);
     return { limited: false, first: !prev, command, gets };
   }

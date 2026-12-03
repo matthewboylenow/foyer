@@ -121,7 +121,7 @@ describe('heartbeat route on the live store', () => {
   });
 
   it('uses the cached version without a Neon query when the cache holds one', async () => {
-    await cached('tenant-a', `version:${displayRow.id}`, 60, async () => 'v-cached');
+    await cached('tenant-a', 'version:portrait:on', 60, async () => 'v-cached');
     const res = await post({ slideId: 's1' });
     expect((await res.json()).version).toBe('v-cached');
     expect(neonCalls).not.toContain('select');

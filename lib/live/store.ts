@@ -30,6 +30,8 @@ export interface BeatRequest {
   viewport: string | null;
   /** Beats closer together than this are refused (rate limit without a counter). */
   minIntervalMs: number;
+  /** The hash expires this long after the beat (so a display that is gone stops leaving a hash behind). */
+  ttlSec: number;
 }
 
 export interface BeatResult {
@@ -49,6 +51,7 @@ export interface CheckinRequest {
   /** JSON, already serialised. */
   info: string;
   minIntervalMs: number;
+  ttlSec: number;
 }
 
 export interface CheckinResult {
@@ -152,7 +155,7 @@ export class MemoryStore implements LiveStore {
     const prev = await this.hgetall(req.liveKey);
     const gets = await this.mget(req.getKeys);
     if (beatLimited(prev, req)) return { limited: true, prev, reload: false, gets };
-    await this.hset(req.liveKey, beatFields(prev, req));
+    await this.hset(req.liveKey, beatFields(prev, req), req.ttlSec);
     const reload = (await this.getdel(req.reloadKey)) !== null;
     return { limited: false, prev, reload, gets };
   }
@@ -162,7 +165,7 @@ export class MemoryStore implements LiveStore {
     if (beatLimited(prev ? { lastBeat: prev.lastSeen } : null, { ...req, liveKey: '', reloadKey: '', slideId: null, viewport: null })) {
       return { limited: true, first: false, command: null, gets };
     }
-    await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info });
+    await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
     const command = await this.getdel(req.cmdKey);
     return { limited: false, first: !prev, command, gets };
   }
