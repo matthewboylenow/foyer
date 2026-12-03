@@ -1,7 +1,7 @@
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { collections, overrides, settings, slides, type Override, type OverrideContent, type OverrideRecurrence } from '@/lib/db/schema';
-import { inArray } from 'drizzle-orm';
+import { inArray, like } from 'drizzle-orm';
 import { conflictsWith, validRecurrence } from './schedule';
 import { touchPubOverrides } from '@/lib/manifest/pointer';
 
@@ -22,9 +22,11 @@ export interface OverrideInput {
   active: boolean;
 }
 
-/** `slides.sourceId` of a slide the emergency form created. Publishes skip
- *  these; they live and die with their override. */
-export const EMERGENCY_SOURCE = 'emergency';
+/** Prefix of `slides.sourceId` for a slide the emergency form created
+ *  (`emergency:<random>`, unique per notice because of the tenant/sourceId
+ *  index). Publishes skip these; they live and die with their override. */
+export const EMERGENCY_SOURCE_PREFIX = 'emergency:';
+export const newEmergencySource = () => `${EMERGENCY_SOURCE_PREFIX}${crypto.randomUUID()}`;
 
 export class OverrideConflict extends Error {
   constructor(public readonly names: string[]) {
@@ -156,7 +158,7 @@ export async function endOverride(tenantId: string, id: string, now = new Date()
 /** An emergency's slide goes with it: deactivated, so it never enters a publish or the grid as live content. */
 async function retireEmergencySlides(tenantId: string, o: Override, now: Date): Promise<void> {
   if (o.content.kind !== 'slides' || !o.content.emergency || o.content.slideIds.length === 0) return;
-  await db.update(slides).set({ active: false, updatedAt: now }).where(and(eq(slides.tenantId, tenantId), inArray(slides.id, o.content.slideIds), eq(slides.sourceId, EMERGENCY_SOURCE)));
+  await db.update(slides).set({ active: false, updatedAt: now }).where(and(eq(slides.tenantId, tenantId), inArray(slides.id, o.content.slideIds), like(slides.sourceId, `${EMERGENCY_SOURCE_PREFIX}%`)));
 }
 
 export async function deleteOverride(tenantId: string, id: string): Promise<boolean> {

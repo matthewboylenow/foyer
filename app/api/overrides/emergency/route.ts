@@ -5,7 +5,8 @@ import { logAudit } from '@/lib/auth/session';
 import { db } from '@/lib/db/client';
 import { displays, slides } from '@/lib/db/schema';
 import type { GeneralContent } from '@/lib/db/schema';
-import { saveOverride, findConflicts, endOverride, EMERGENCY_SOURCE, type OverrideInput } from '@/lib/overrides/store';
+import { saveOverride, findConflicts, endOverride, newEmergencySource, type OverrideInput } from '@/lib/overrides/store';
+import { getPubRecord } from '@/lib/manifest/pointer';
 
 /**
  * POST /api/overrides/emergency — one form, on every screen now.
@@ -41,7 +42,7 @@ export async function POST(req: Request) {
   // Tagged so publishes skip it and ending the override retires it.
   const [slide] = await db.insert(slides).values({
     tenantId: tenant.id, templateType: 'general', title: `Emergency: ${headline}`, content, contentLandscape: content,
-    scheduleType: 'evergreen', active: true, weight: 1, priority: false, targetDisplays: [], sourceId: EMERGENCY_SOURCE,
+    scheduleType: 'evergreen', active: true, weight: 1, priority: false, targetDisplays: [], sourceId: newEmergencySource(),
     createdBy: session?.user?.email ?? null, updatedBy: session?.user?.email ?? null,
   }).returning();
   const row = await saveOverride(tenant.id, {
@@ -49,7 +50,10 @@ export async function POST(req: Request) {
     priority: 100, startAt: now, endAt, recurrence: null, active: true,
   }, session?.user?.email ?? null);
   await logAudit({ tenantId: tenant.id, userId: session?.user?.id, userEmail: session?.user?.email ?? undefined, action: 'override.emergency', targetType: 'override', targetId: row.id, metadata: { headline, endAt: endAt?.toISOString() ?? null } });
-  return Response.json({ override: row, slideId: slide.id }, { status: 201, headers: { 'Cache-Control': 'no-store' } });
+  // Before a tenant's first publish there is no pointer for an override to
+  // change; say so instead of promising screens.
+  const live = !!(await getPubRecord(tenant.id).catch(() => null));
+  return Response.json({ override: row, slideId: slide.id, live }, { status: 201, headers: { 'Cache-Control': 'no-store' } });
 }
 
 function escapeHtml(s: string): string {

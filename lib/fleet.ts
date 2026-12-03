@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gt, gte, isNull, lt, lte, min, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { devices, displays, displayEvents, errors, overrides, settings, tenants } from '@/lib/db/schema';
 import type { AgentCommand, Display, DisplayEvent, Settings } from '@/lib/db/schema';
@@ -572,9 +572,10 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
   const soon = await db.query.overrides.findMany({
     where: and(eq(overrides.active, true), gte(overrides.startAt, now), lte(overrides.startAt, new Date(now.getTime() + 24 * 3600_000 + 10 * 60_000))),
   });
-  // Refresh the hint from what Neon just told us (next start after now, if any).
-  const nextStart = soon.map((o) => new Date(o.startAt as Date).getTime()).filter((t) => t > now.getTime()).sort((a, b) => a - b)[0];
-  await live().set('global:nextOverrideStart', nextStart ? String(nextStart) : '', 7 * 24 * 3600).catch(() => {});
+  // Refresh the hint from the true next start across every tenant (not from
+  // the 24 h window above, which would hide anything further out).
+  const [{ next }] = await db.select({ next: min(overrides.startAt) }).from(overrides).where(and(eq(overrides.active, true), gt(overrides.startAt, now)));
+  await live().set('global:nextOverrideStart', next ? String(new Date(next).getTime()) : '', 7 * 24 * 3600).catch(() => {});
   let sent = 0;
   for (const o of soon) {
     const startsIn = new Date(o.startAt as Date).getTime() - now.getTime();

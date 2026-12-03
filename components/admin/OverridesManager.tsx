@@ -168,12 +168,13 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
     setBusy(true);
     try {
       const res = await fetch('/api/overrides/emergency', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ headline: emergency.headline, body: emergency.body, durationMin: emergency.durationMin ? Number(emergency.durationMin) : undefined }) });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as { error?: string; live?: boolean };
       if (!res.ok) {
         toast.error(data.error ?? 'Could not post it');
         return;
       }
-      toast.success('On every screen within a minute');
+      if (data.live === false) toast.warning('Saved, but the screens have never been published to: press Publish on the Slides page first');
+      else toast.success('On every screen within a minute (ten overnight)');
       setEmergency(null);
       await refresh();
     } finally {
