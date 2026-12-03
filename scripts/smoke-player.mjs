@@ -99,7 +99,7 @@ await page.route(`**/api/display/${DISPLAY_ID}/heartbeat`, (route) => {
   heartbeats++;
   route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, version: 'smoke-v1', reload: false }) });
 });
-await page.route(`**/api/display/${DISPLAY_ID}`, (route) =>
+await page.route((u) => u.pathname === `/api/display/${DISPLAY_ID}`, (route) =>
   route.fulfill({ status: 200, contentType: 'application/json', headers: { ETag: '"smoke-v1"' }, body: JSON.stringify(playlist) }),
 );
 await page.route('**/api/errors', async (route) => {
@@ -153,7 +153,7 @@ else if (videoOk.readyState < 2) problems.push(`background video never loaded (r
   await side.route(`**/api/display/${DISPLAY_ID}/heartbeat`, (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, version: 'smoke-v1', reload: false }) }),
   );
-  await side.route(`**/api/display/${DISPLAY_ID}`, (route) =>
+  await side.route((u) => u.pathname === `/api/display/${DISPLAY_ID}`, (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', headers: { ETag: '"smoke-v1"' }, body: JSON.stringify(playlist) }),
   );
   await side.goto(`${BASE_URL}/display/${DISPLAY_ID}`, { waitUntil: 'load', timeout: 60_000 });

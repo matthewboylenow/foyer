@@ -12,9 +12,11 @@ const NO_STORE = { 'Cache-Control': 'no-store' };
  * current manifest version from the publication pointer (live store, no
  * database) and redirects to the immutable manifest URL, which the CDN
  * serves. The player follows the redirect on start-up and whenever the
- * heartbeat says the version moved. A request without If-None-Match
- * means the page just started; that is counted so a kiosk that reloads
- * itself every few minutes is visible on the Displays page.
+ * heartbeat says the version moved. `?resolve=1` answers the version and
+ * URL as JSON instead of redirecting (the player's refetch path). Every
+ * plain request is counted as a page load so a kiosk that reloads itself
+ * every few minutes is visible on the Displays page; the resolve calls
+ * (polls) are not.
  *
  * Before the tenant's first publish there is no pointer; the player then
  * gets an empty playlist and shows the fallback slide.
@@ -27,7 +29,8 @@ export async function GET(
   try {
     const display = await getDisplayCached(displayId);
     if (!display) return Response.json({ error: 'Unknown display' }, { status: 404, headers: NO_STORE });
-    if (!req.headers.get('if-none-match')) {
+    const resolveOnly = new URL(req.url).searchParams.get('resolve') === '1';
+    if (!resolveOnly) {
       void countPageLoad({ tenantId: display.tenantId, id: display.id }, req.headers.get('user-agent')).catch(() => {});
     }
     const pub = await getPubRecord(display.tenantId);
@@ -38,7 +41,7 @@ export async function GET(
     const version = versionOf(doc);
     await rememberVersionDoc(doc);
     const url = new URL(`/api/manifest/${displayId}/${version}.json`, req.url);
-    if (new URL(req.url).searchParams.get('resolve') === '1') {
+    if (resolveOnly) {
       return Response.json({ version, url: url.pathname }, { headers: NO_STORE });
     }
     return new Response(null, { status: 302, headers: { Location: url.pathname, ...NO_STORE } });

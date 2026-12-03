@@ -53,8 +53,30 @@ type ApiResponse = {
 const CACHE_KEY_PREFIX = 'lastFetch.v2';
 // The heartbeat (every HEARTBEAT_MS) carries the server's playlist version,
 // so we only fetch the playlist when it changes. The poll below is a
-// safety net for the case where heartbeats fail but GETs succeed; with
-// If-None-Match it costs the server one cheap query.
+// safety net for the case where heartbeats fail but GETs succeed; it asks
+// only for the version (no database) and stops there when nothing moved.
+/**
+ * Load the playlist: ask which version this screen should be on (cheap, no
+ * database), then fetch that immutable manifest through the browser's HTTP
+ * cache (the CDN keeps it for a year). A server that answers the first
+ * step with a playlist (before the first publish, or a test fixture) is
+ * accepted as is. Returns null when nothing changed or nothing answered.
+ */
+async function fetchPlaylist(displayId: string, knownVersion: string | null, initial = false): Promise<ApiResponse | null> {
+  // The plain URL is counted server-side as a page load and redirects
+  // straight to the manifest; polls use ?resolve=1, which is not counted.
+  const res = await fetch(`/api/display/${displayId}${initial ? '' : '?resolve=1'}`, { cache: 'no-store', redirect: 'follow' });
+  if (!res.ok) return null;
+  const data = (await res.json()) as ApiResponse & { url?: string };
+  if (data?.slides) return data;
+  if (typeof data?.url !== 'string') return null;
+  if (data.version && data.version === knownVersion) return null;
+  const m = await fetch(data.url, { redirect: 'follow' });
+  if (!m.ok) return null;
+  const manifest = (await m.json()) as ApiResponse;
+  return manifest?.slides ? manifest : null;
+}
+
 const HEARTBEAT_MS = 60_000;
 const POLL_INTERVAL_MS = 15 * 60_000;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -183,10 +205,9 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   useEffect(() => {
     async function init() {
       try {
-        const res = await fetch(`/api/display/${displayId}`, { cache: 'no-store' });
-        if (res.ok) {
-          const data = (await res.json()) as ApiResponse;
-          if (data?.slides && data.slides.length > 0) {
+        const data = await fetchPlaylist(displayId, null, true);
+        if (data) {
+          if (data.slides.length > 0) {
             saveToCache(displayId, data);
             versionRef.current = data.version ?? null;
             quietRef.current = data.quietHours ?? null;
@@ -220,17 +241,10 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   }, [displayId]);
 
   // Fetch the playlist and queue any change for the next loop boundary.
-  // Sends If-None-Match so an unchanged playlist is a 304 (one cheap query
-  // server-side, no body).
   const refetch = useCallback(async () => {
     try {
-      const headers: Record<string, string> = {};
-      if (versionRef.current) headers['If-None-Match'] = `"${versionRef.current}"`;
-      const res = await fetch(`/api/display/${displayId}`, { cache: 'no-store', headers });
-      if (res.status === 304) return;
-      if (!res.ok) return;
-      const data = (await res.json()) as ApiResponse;
-      if (!data?.slides) return;
+      const data = await fetchPlaylist(displayId, versionRef.current);
+      if (!data) return;
       versionRef.current = data.version ?? null;
       quietRef.current = data.quietHours ?? null;
       setTheme((prev) => (JSON.stringify(prev) === JSON.stringify(data.theme ?? null) ? prev : (data.theme ?? null)));

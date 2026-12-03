@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { displays, displayEvents, errors, settings, tenants } from '@/lib/db/schema';
 import type { AgentCommand, Display, DisplayEvent, Settings } from '@/lib/db/schema';
