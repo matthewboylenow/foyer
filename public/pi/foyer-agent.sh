@@ -15,6 +15,8 @@
 # Files:
 #   /etc/foyer/foyer.env      FOYER_URL, FOYER_DISPLAY_ID, FOYER_DEVICE_ID, FOYER_USER, FOYER_CHROMIUM
 #   /etc/foyer/local.env      device settings that survive updates (FOYER_ROTATE, …)
+#   /var/lib/foyer/media      the media store (hash-named, verified; state.json)
+#   foyer-agent.sh --sync-media   fetch the current playlist's media (run via systemd-run)
 #   /etc/foyer/agent.token    agent credential (0600, root)
 #   /etc/foyer/player.key     player credential (0600, root; read by the kiosk launcher)
 #   /etc/foyer/release.pub    Ed25519 public key that signs releases
@@ -24,7 +26,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.1.0"
+AGENT_VERSION="2.2.0"
 
 ETC=/etc/foyer
 VAR=/var/lib/foyer
@@ -35,6 +37,107 @@ mkdir -p "$VAR"
 [[ -f "$ETC/foyer.env" ]] && source "$ETC/foyer.env"
 # shellcheck disable=SC1091
 [[ -f "$ETC/local.env" ]] && source "$ETC/local.env"
+
+# ── Media store (v2.2) ───────────────────────────────────────────────────────
+# Every file the display's current playlist needs is kept on disk, named by
+# its content hash and verified before use, so the screen plays through an
+# outage. foyer-media-server.py serves the directory to the page on
+# 127.0.0.1:8787. The sync runs in its own transient unit (systemd-run) so
+# a long download never delays the minutely check-in.
+MEDIA_DIR="$VAR/media"
+MEDIA_STATE="$MEDIA_DIR/state.json"
+FRAMES="$VAR/frames"
+
+media_free_kb() { df -Pk "$MEDIA_DIR" 2>/dev/null | awk 'NR==2{print $4}'; }
+media_total_kb() { df -Pk "$MEDIA_DIR" 2>/dev/null | awk 'NR==2{print $2}'; }
+
+write_media_state() {
+  # write_media_state VERSION TOTAL READY DOWNLOADING DYNAMIC MISSING...
+  local version="$1" total="$2" ready="$3" downloading="$4" dynamic="$5"; shift 5
+  local cached=""; [[ $# -eq 0 && -z "$downloading" ]] && cached="$version"
+  local free_mb; free_mb=$(( $(media_free_kb || echo 0) / 1024 ))
+  local prev_stuck; prev_stuck="$(jq -r '.lastStuckRecoveryAt // empty' "$MEDIA_STATE" 2>/dev/null || true)"
+  jq -n --arg version "$version" --arg cached "$cached" --argjson total "$total" --argjson ready "$ready" \
+    --arg downloading "$downloading" --argjson dynamic "$dynamic" --argjson free "$free_mb" --arg stuck "$prev_stuck" \
+    '{version:$version, cachedVersion:(if $cached=="" then null else $cached end), mediaTotal:$total, mediaReady:$ready,
+      mediaDownloading:(if $downloading=="" then null else $downloading end), mediaMissing:$ARGS.positional, dynamic:$dynamic,
+      mediaFreeMb:$free, lastStuckRecoveryAt:(if $stuck=="" then null else $stuck end), updatedAt:(now|todate)}' \
+    --args "$@" > "$MEDIA_STATE.tmp" && mv -f "$MEDIA_STATE.tmp" "$MEDIA_STATE"
+}
+
+sync_media() {
+  mkdir -p "$MEDIA_DIR"; chmod 0755 "$MEDIA_DIR" 2>/dev/null || true
+  local res url version manifest
+  res="$(curl -fsS --max-time 20 "$FOYER_URL/api/display/$FOYER_DISPLAY_ID?resolve=1" 2>/dev/null)" || return 0
+  url="$(echo "$res" | jq -r '.url // empty')"; version="$(echo "$res" | jq -r '.version // empty')"
+  [[ -z "$url" || -z "$version" ]] && return 0
+  manifest="$(curl -fsS --max-time 60 "$FOYER_URL$url" 2>/dev/null)" || return 0
+  local dynamic; dynamic="$(echo "$manifest" | jq -c '((.slides|length) > 1) or any(.slides[]?; .resolvedMedia.bgVideoUrl != null)' 2>/dev/null || echo true)"
+  local total=0 ready=0 missing=()
+  while read -r sha ext bytes murl; do
+    [[ -z "$sha" ]] && continue
+    total=$((total + 1))
+    local f="$MEDIA_DIR/$sha.$ext"
+    if [[ -s "$f" ]]; then touch "$f"; ready=$((ready + 1)); continue; fi
+    # Keep at least 1 GB or 10 % of the disk free, whichever is larger.
+    local avail total_kb reserve need
+    avail="$(media_free_kb || echo 0)"; total_kb="$(media_total_kb || echo 0)"
+    reserve=$(( total_kb / 10 )); (( reserve < 1048576 )) && reserve=1048576
+    need=$(( bytes / 1024 + reserve ))
+    if (( avail < need )); then missing+=("$murl (no space)"); continue; fi
+    write_media_state "$version" "$total" "$ready" "$murl" "$dynamic" "${missing[@]}"
+    local full="$murl"; [[ "$murl" == /* ]] && full="$FOYER_URL$murl"
+    if curl -fsSL --max-time 900 -C - -o "$f.part" "$full" 2>/dev/null && [[ "$(sha256sum "$f.part" | awk '{print $1}')" == "$sha" ]]; then
+      mv -f "$f.part" "$f"; ready=$((ready + 1))
+    else
+      rm -f "$f.part"; missing+=("$murl")
+    fi
+  done < <(echo "$manifest" | jq -r '.media[]? | select(.sha256 and .ext) | "\(.sha256) \(.ext) \(.bytes // 0) \(.url)"')
+  # Files no manifest has needed for a week go; stale partials go after a day.
+  find "$MEDIA_DIR" -maxdepth 1 -type f -name '*.part' -mtime +1 -delete 2>/dev/null || true
+  while IFS= read -r f; do
+    local base; base="$(basename "$f")"; base="${base%.*}"
+    echo "$manifest" | jq -e --arg b "$base" 'any(.media[]?; .sha256 == $b)' >/dev/null 2>&1 || rm -f "$f"
+  done < <(find "$MEDIA_DIR" -maxdepth 1 -type f ! -name 'state.json' ! -name '*.part' -mtime +7 2>/dev/null)
+  write_media_state "$version" "$total" "$ready" "" "$dynamic" "${missing[@]}"
+}
+
+if [[ "${1:-}" == "--sync-media" ]]; then
+  : "${FOYER_URL:?FOYER_URL is not set}"; : "${FOYER_DISPLAY_ID:?FOYER_DISPLAY_ID is not set}"
+  sync_media; exit 0
+fi
+
+kick_media_sync() {
+  command -v systemd-run >/dev/null || return 0
+  systemctl is-active --quiet foyer-media-sync.service 2>/dev/null && return 0
+  systemd-run --quiet --collect --unit=foyer-media-sync -p Nice=10 -p IOSchedulingClass=idle \
+    /usr/local/bin/foyer-agent.sh --sync-media >/dev/null 2>&1 || true
+}
+
+# Frame watchdog: a small screenshot every five minutes; the same bytes
+# three times in a row while the playlist is dynamic (several slides, or a
+# video) means Chromium is stuck on one frame. Restart it, at most once per
+# half hour; never reboot.
+frame_watchdog() {
+  [[ "$(( $(date +%-M) % 5 ))" -eq 0 ]] || return 0
+  [[ -s "$MEDIA_STATE" ]] && [[ "$(jq -r '.dynamic // true' "$MEDIA_STATE")" == "true" ]] || return 0
+  pgrep -f -- '--kiosk' >/dev/null 2>&1 || return 0
+  local out="/tmp/foyer-frame.png"; rm -f "$out"
+  if [[ -n "${wayland_sock:-}" ]] && command -v grim >/dev/null; then
+    sudo -u "$FOYER_USER" env XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_sock" grim -s 0.1 -t png "$out" 2>/dev/null || true
+  fi
+  [[ -s "$out" ]] || return 0
+  local sum; sum="$(md5sum "$out" | awk '{print $1}')"
+  echo "$(date +%s) $sum" >> "$FRAMES"; tail -n 3 "$FRAMES" > "$FRAMES.tmp" && mv -f "$FRAMES.tmp" "$FRAMES"
+  [[ "$(wc -l < "$FRAMES")" -ge 3 ]] || return 0
+  [[ "$(awk '{print $2}' "$FRAMES" | sort -u | wc -l)" -eq 1 ]] || return 0
+  local last; last="$(jq -r '.lastStuckRecoveryAt // empty' "$MEDIA_STATE" 2>/dev/null || true)"
+  if [[ -n "$last" ]] && (( $(date +%s) - $(date -d "$last" +%s 2>/dev/null || echo 0) < 1800 )); then return 0; fi
+  log "frame watchdog: same frame for 15 minutes on dynamic content; restarting chromium"
+  pkill -f -- '--kiosk' || true
+  : > "$FRAMES"
+  jq --arg t "$(date -Is)" '.lastStuckRecoveryAt = $t' "$MEDIA_STATE" > "$MEDIA_STATE.tmp" 2>/dev/null && mv -f "$MEDIA_STATE.tmp" "$MEDIA_STATE"
+}
 : "${FOYER_URL:?FOYER_URL is not set}"
 : "${FOYER_DISPLAY_ID:?FOYER_DISPLAY_ID is not set}"
 FOYER_USER="${FOYER_USER:-pi}"
@@ -124,6 +227,12 @@ payload="$(jq -n \
     gatewayMs:($gatewayMs|tonumber? // null), foyerMs:($foyerMs|tonumber? // null),
     lossPct:($lossPct|tonumber? // null)}')"
 
+# Media store state rides along (see sync_media).
+if [[ -s "$MEDIA_STATE" ]]; then
+  payload="$(jq -cn --argjson p "$payload" --slurpfile m "$MEDIA_STATE" \
+    '$p + ($m[0] | {cachedVersion, mediaReady, mediaTotal, mediaMissing, mediaDownloading, mediaFreeMb, lastStuckRecoveryAt} | with_entries(select(.value != null)))' 2>/dev/null || echo "$payload")"
+fi
+
 # ── Journal and acks ─────────────────────────────────────────────────────────
 journal() { echo "$(date +%s) $1 $2 $3" >> "$JOURNAL"; tail -n 400 "$JOURNAL" > "$JOURNAL.tmp" 2>/dev/null && mv "$JOURNAL.tmp" "$JOURNAL"; }
 last_state() { awk -v id="$1" '$2==id{s=$4} END{print s}' "$JOURNAL" 2>/dev/null; }
@@ -171,6 +280,13 @@ else
   cmd_type="$(echo "$reply" | jq -r '.command // empty' 2>/dev/null || true)"
   cmd_args="$(echo "$reply" | jq -c '{code: (.code // empty)}' 2>/dev/null || echo '{}')"
 fi
+kick_media_sync
+
+user_uid="$(id -u "$FOYER_USER" 2>/dev/null || echo 1000)"
+runtime_dir="/run/user/$user_uid"
+wayland_sock="$(ls "$runtime_dir" 2>/dev/null | grep -m1 '^wayland-[0-9]*$' || true)"
+frame_watchdog
+
 [[ -z "$cmd_type" ]] && exit 0
 
 # Dedupe: a command id already past "received" is never run twice.
@@ -182,10 +298,6 @@ if [[ -n "$cmd_id" ]]; then
   journal "$cmd_id" "$cmd_type" received; ack "$cmd_id" received
 fi
 log "command: $cmd_type ${cmd_id:+($cmd_id)}"
-
-user_uid="$(id -u "$FOYER_USER" 2>/dev/null || echo 1000)"
-runtime_dir="/run/user/$user_uid"
-wayland_sock="$(ls "$runtime_dir" 2>/dev/null | grep -m1 '^wayland-[0-9]*$' || true)"
 
 finish() {
   # finish STATE [RESULT]
@@ -278,6 +390,9 @@ do_update() {
   stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "cannot stage in /usr/local/bin"; rm -rf "$tmp"; return; }
   if ! { cp "$tmp/foyer-agent.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-agent.sh; }; then
     finish failed "installing the agent failed (disk full?)"; rm -rf "$tmp" "$stage"; return
+  fi
+  if [[ -s "$tmp/foyer-media-server.py" ]]; then
+    stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" && cp "$tmp/foyer-media-server.py" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-media-server.py || log "media server install failed"
   fi
   stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "agent installed, installer staging failed"; rm -rf "$tmp"; return; }
   if ! { cp "$tmp/install.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-install.sh; }; then

@@ -309,6 +309,23 @@ bad cached build cannot loop. The kiosk launcher (installer v2.1, agent
 2.1.0: use "Update Pi agent") starts Chromium after 20 s without network
 once a service worker exists in the profile.
 
+**Media on the Pi.** Agent 2.2 keeps every file the display's current
+playlist needs in `/var/lib/foyer/media`, named by content hash and
+verified before use, and serves it to the page from `127.0.0.1:8787`
+(`foyer-media-server.py`, read-only, loopback only). The page plays local
+files when it has them and the CDN otherwise, so a Pi plays through an
+outage with nothing but power. Downloads run in their own transient unit
+after each check-in, keep at least 1 GB or 10 % of the disk free, and files
+no playlist has needed for a week are removed. The device line on the
+Displays page shows "media n/m on device", what is being fetched, free
+space and the cached version. The manifest carries each file's `sha256`,
+`bytes` and `ext`; hashes are computed when a file is registered and the
+hourly cron fills in any that are missing. The same agent run also keeps a
+frame watchdog: a small screenshot every five minutes, and if the image is
+identical for fifteen minutes while the playlist is dynamic (several slides
+or a video) it restarts Chromium, at most once per half hour, and the card
+says so. Rollout: "Update Pi agent" (2.2.0) on each Pi.
+
 **Manifests and the pointer.** `t:<tenant>:pub` in the live store is the
 only thing that says which snapshot the screens are on; if it is ever lost
 it is rebuilt from the newest snapshot on the next request, and the hourly

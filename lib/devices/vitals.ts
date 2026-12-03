@@ -40,6 +40,13 @@ export function sanitizeAgentInfo(body: Record<string, unknown>): AgentInfo {
     gatewayMs: num('gatewayMs'),
     foyerMs: num('foyerMs'),
     lossPct: num('lossPct'),
+    cachedVersion: (() => { const v = str('cachedVersion', 16); return v && /^[0-9a-f]{16}$/.test(v) ? v : undefined; })(),
+    mediaReady: num('mediaReady'),
+    mediaTotal: num('mediaTotal'),
+    mediaMissing: Array.isArray(body.mediaMissing) ? (body.mediaMissing as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 10).map((x) => x.slice(0, 120)) : undefined,
+    mediaDownloading: str('mediaDownloading', 160),
+    mediaFreeMb: num('mediaFreeMb'),
+    lastStuckRecoveryAt: str('lastStuckRecoveryAt', 40),
     // remoteIp is set by the server, never taken from the body.
   };
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as AgentInfo;

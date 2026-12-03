@@ -155,6 +155,9 @@ export const media = pgTable('media', {
   width: integer('width'),
   height: integer('height'),
   bytes: integer('bytes'),
+  /** Content hash (hex). Lets a Raspberry Pi store the file by hash and
+   *  verify it; filled at registration or by the hourly backfill. */
+  sha256: text('sha256'),
   uploadedAt: timestamp('uploaded_at', { withTimezone: true }).defaultNow().notNull(),
   uploadedBy: text('uploaded_by'),
 });
@@ -584,6 +587,17 @@ export type AgentInfo = {
   lossPct?: number;
   /** Whether the device holds an agent token (v2) or still uses the display id (v1). */
   enrolled?: boolean;
+  /** Agent v2.2 media store: the manifest version whose media is fully on
+   *  disk, how many of the current manifest's files are ready, what is
+   *  being fetched, and free space. */
+  cachedVersion?: string;
+  mediaReady?: number;
+  mediaTotal?: number;
+  mediaMissing?: string[];
+  mediaDownloading?: string;
+  mediaFreeMb?: number;
+  /** When the screenshot watchdog last restarted Chromium (ISO). */
+  lastStuckRecoveryAt?: string;
   /** Set by the server: the public address the check-in came from. */
   remoteIp?: string;
 };

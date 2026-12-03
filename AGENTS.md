@@ -52,6 +52,16 @@ or anything under `/admin`: those are live, and the smoke test mocks them
 at the page level. Media cached by the worker is keyed by full URL, so a
 changed file must get a new name (already the rule for `public/media`).
 
+## Media files
+
+Media rows carry `sha256` and `bytes`; the manifest lists them with an
+`ext`, and Raspberry Pis store and verify files by hash
+(`public/pi/foyer-agent.sh --sync-media`, served by
+`public/pi/foyer-media-server.py`). Register uploads through
+`POST /api/media` so the hash is computed; never point a media row at a
+URL whose bytes can change. The player maps CDN URLs to local ones in
+`lib/player/local-media.ts`; everything else keeps using the CDN URL.
+
 ## What the player must survive
 
 - Database down: `TenantTheme` falls back to brand defaults; the player

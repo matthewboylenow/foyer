@@ -22,9 +22,9 @@ vi.mock('@/lib/db/client', () => ({
         findMany: async () => {
           neonCalls.push('media');
           return [
-            { id: 'm-logo', blobUrl: '/media/logo.png' },
-            { id: 'm-bg', blobUrl: '/media/bg.jpg' },
-            { id: 'm-later', blobUrl: '/media/later.mp4' },
+            { id: 'm-logo', blobUrl: '/media/logo.png', sha256: null, bytes: null },
+            { id: 'm-bg', blobUrl: '/media/bg.jpg', sha256: 'b'.repeat(64), bytes: 1234 },
+            { id: 'm-later', blobUrl: '/media/later.mp4', sha256: 'c'.repeat(64), bytes: 99 },
           ];
         },
       },
@@ -68,7 +68,11 @@ describe('manifest builder', () => {
     expect(m!.upcoming.map((s) => s.id)).toEqual(['b']);
     expect(m!.slides[0].resolvedMedia).toEqual({ bgImageUrl: '/media/bg.jpg' });
     expect(m!.slides[1].resolvedMedia).toEqual({ logoUrl: '/media/logo.png' });
-    expect(m!.media.map((x) => x.url)).toEqual(['/media/bg.jpg', '/media/later.mp4', '/media/logo.png']);
+    expect(m!.media).toEqual([
+      { url: '/media/bg.jpg', sha256: 'b'.repeat(64), bytes: 1234, ext: 'jpg' },
+      { url: '/media/later.mp4', sha256: 'c'.repeat(64), bytes: 99, ext: 'mp4' },
+      { url: '/media/logo.png' },
+    ]);
     expect(m!.theme).toMatchObject({ navy: '#123456', rust: '#654321', logoUrl: '/media/logo.png' });
     expect(m!.version).toBe(versionOf(doc()));
     expect(m!.slides[0].startAt).toBeNull();

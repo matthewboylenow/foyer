@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Foyer kiosk installer for Raspberry Pi (v2.1)
+# Foyer kiosk installer for Raspberry Pi (v2.2)
 # ==========================================
 #
 # Turns a Raspberry Pi running Raspberry Pi OS 64-bit (Lite or Desktop,
@@ -384,6 +384,40 @@ else
     echo "Could not download $FOYER_URL/pi/foyer-agent.sh" >&2; exit 1
   fi
   chmod 0755 /usr/local/bin/foyer-agent.sh.new && mv -f /usr/local/bin/foyer-agent.sh.new /usr/local/bin/foyer-agent.sh
+fi
+
+# Local media server: the page plays the store from 127.0.0.1:8787.
+install -d -m 0755 /var/lib/foyer/media
+if [[ ! -x /usr/local/bin/foyer-media-server.py ]]; then
+  if curl -fsSL "$FOYER_URL/pi/foyer-media-server.py" -o /usr/local/bin/.foyer-media-server.py.new; then
+    chmod 0755 /usr/local/bin/.foyer-media-server.py.new && mv -f /usr/local/bin/.foyer-media-server.py.new /usr/local/bin/foyer-media-server.py
+  else
+    echo "Could not download the media server; the screen streams from the CDN until the next update." >&2
+  fi
+fi
+cat > /etc/systemd/system/foyer-media.service <<'EOF'
+[Unit]
+Description=Foyer local media server (127.0.0.1:8787, read-only)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/foyer-media-server.py
+Restart=always
+RestartSec=2
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/var/lib/foyer/media
+
+[Install]
+WantedBy=multi-user.target
+EOF
+if [[ -x /usr/local/bin/foyer-media-server.py ]]; then
+  systemctl daemon-reload
+  systemctl enable --now foyer-media.service >/dev/null 2>&1 || true
+  systemctl restart foyer-media.service >/dev/null 2>&1 || true
 fi
 
 cat > /etc/systemd/system/foyer-agent.service <<'EOF'
