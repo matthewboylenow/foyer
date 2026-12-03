@@ -84,7 +84,7 @@ describe('publication pointer', () => {
     expect(versionOf(versionDocFor({ ...display, id: '22222222-2222-4222-8222-222222222222' }, pub, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, settingsUpdatedAt: 'b' }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, snapshotId: 's2' }, new Date()))).not.toBe(base);
-    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ schema: MANIFEST_SCHEMA, overrides: '', defaultContent: '', snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0, quiet: quietSpec() }));
+    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ schema: MANIFEST_SCHEMA, overrides: '', overrideId: '', defaultContent: '', snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0, quiet: quietSpec() }));
     // Overrides and a display's default web page are inputs too.
     expect(versionOf(versionDocFor(display, { ...pub, overridesVersion: 'o1' }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor({ ...display, defaultContent: { kind: 'url', url: 'https://x' } }, pub, new Date()))).not.toBe(base);
@@ -97,6 +97,22 @@ describe('publication pointer', () => {
   const snapB = { id: 'b', tenantId: 't', publishedAt: new Date('2026-12-02T00:00:00Z'), publishedBy: 'mcp', reason: 'mcp', slides: [{ active: true, scheduleType: 'dated', startAt: '2026-12-24T00:00:00Z', endAt: null }] };
   const ra: PubRecord = { snapshotId: 'a', publishedAt: '2026-12-01T00:00:00.000Z', publishedBy: 'matt', reason: 'manual', settingsUpdatedAt: '2026-12-01T00:00:00.000Z', boundaries: [] };
   const rb: PubRecord = { ...ra, snapshotId: 'b', publishedAt: '2026-12-02T00:00:00.000Z', publishedBy: 'mcp', reason: 'mcp', boundaries: [new Date('2026-12-24T00:00:00Z').getTime()] };
+
+  it('the winning override is chosen at the time of hashing from the compact schedules, so versions move on time without boundaries', () => {
+    const tue = { id: 'o1', priority: 50, targetDisplays: [], startAt: null, endAt: null, endedAt: null, recurrence: { days: [2], start: '19:00', end: '20:30' }, createdAt: '2026-12-01T00:00:00.000Z' };
+    const emergency = { id: 'o2', priority: 100, targetDisplays: ['22222222-2222-4222-8222-222222222222'], startAt: '2026-12-09T00:00:00.000Z', endAt: null, endedAt: null, recurrence: null, createdAt: '2026-12-09T00:00:00.000Z' };
+    const pub: PubRecord = { snapshotId: 's1', publishedAt: 'p', publishedBy: null, reason: 'manual', settingsUpdatedAt: 'a', boundaries: [], overridesVersion: 'fp', overrides: [tue, emergency], timezone: 'America/New_York' };
+    const on = versionDocFor(display, pub, new Date('2026-12-09T00:30:00Z')); // Tue 19:30 New York
+    const off = versionDocFor(display, pub, new Date('2026-12-09T02:00:00Z')); // Tue 21:00
+    expect(on.overrideId).toBe('o1');
+    expect(off.overrideId).toBe('');
+    expect(versionOf(on)).not.toBe(versionOf(off));
+    // Same instant, rebuilt pointer with the same data: same document.
+    expect(versionOf(versionDocFor(display, { ...pub, boundaries: [1, 2, 3] }, new Date('2026-12-09T00:30:00Z')))).not.toBe(versionOf(on)); // boundary input differs (dated slides), as it should
+    expect(versionOf(versionDocFor(display, { ...pub }, new Date('2026-12-09T00:30:00Z')))).toBe(versionOf(on));
+    // A targeted emergency wins only on its display.
+    expect(versionDocFor({ ...display, id: '22222222-2222-4222-8222-222222222222' }, pub, new Date('2026-12-09T00:30:00Z')).overrideId).toBe('o2');
+  });
 
   it('set, get, history, settings touch; a missing pointer is rebuilt from the newest snapshot of that tenant', async () => {
     snapshots.a = snapA;

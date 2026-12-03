@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { afterSlideWrite } from '@/lib/overrides/store';
 import { slides } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
 import { logAudit } from '@/lib/auth/session';
@@ -96,6 +97,8 @@ export async function POST(req: Request) {
   if (created.priority && created.active) {
     await publishPlaylist(tenant.id, session?.user?.email ?? null, 'takeover');
   }
+
+  await afterSlideWrite(tenant.id);
 
   return Response.json(created, { status: 201 });
 }

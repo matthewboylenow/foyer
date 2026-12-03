@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, like } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { afterSlideWrite } from '@/lib/overrides/store';
 import { collections, slides } from '@/lib/db/schema';
 import type { GeneralContent } from '@/lib/db/schema';
 import { logAudit } from '@/lib/auth/session';
@@ -159,5 +160,6 @@ export async function createEmailSlides(
     published = true;
   }
 
+  await afterSlideWrite(tenantId);
   return { collectionId: collection.id, collectionName, created, deactivated, published };
 }

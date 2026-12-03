@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { eq, isNull } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { media } from '@/lib/db/schema';
+import { media, settings } from '@/lib/db/schema';
 import { touchPubSettings } from '@/lib/manifest/pointer';
 
 /**
@@ -46,8 +46,14 @@ export async function backfillMediaHashes(limit = 5): Promise<number> {
     }
   }
   // Hashes are manifest content: the version must move or the CDN keeps
-  // serving the unhashed bytes under the same URL.
-  for (const t of touched) await touchPubSettings(t, new Date()).catch(() => {});
+  // serving the unhashed bytes under the same URL. Bump the settings row
+  // (the durable input) and then the pointer, so a later rebuild from Neon
+  // cannot undo it.
+  for (const t of touched) {
+    const now = new Date();
+    await db.update(settings).set({ updatedAt: now }).where(eq(settings.tenantId, t)).catch(() => {});
+    await touchPubSettings(t, now).catch(() => {});
+  }
   return n;
 }
 

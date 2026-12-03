@@ -37,6 +37,7 @@ export async function POST(req: Request) {
     return Response.json(row, { status: 201, headers: NO_STORE });
   } catch (err) {
     if (err instanceof OverrideConflict) return Response.json({ error: `Clashes with ${err.names.join(', ')} (same priority, overlapping time, shared screens). Change the priority or the times.`, conflicts: err.names }, { status: 409 });
+    if (err instanceof Error && /belong/.test(err.message)) return Response.json({ error: err.message }, { status: 400 });
     throw err;
   }
 }

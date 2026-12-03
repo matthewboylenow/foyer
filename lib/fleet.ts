@@ -379,7 +379,7 @@ export async function sendDisplayAlert(
       : kind === 'down'
       ? [
           `The "${display.name}"${where} screen has stopped checking in.`,
-          info.since ? `Last seen ${info.since.toLocaleString('en-US', { timeZone: 'America/New_York' })} Eastern.` : '',
+          info.since ? `Last seen ${info.since.toLocaleString('en-US', { timeZone: s?.timezone || 'UTC', timeZoneName: 'short' })}.` : '',
           '',
           'Things to check: is the TV on and set to the right input? Is the Pi or player powered and on the network?',
           'You can reboot it or take a screenshot from the Displays page:',
@@ -412,6 +412,9 @@ export async function sendDisplayAlert(
 export async function runDisplayCheck(now = new Date()): Promise<{ checked: number; newOutages: number; alerted: number; errorAlerts?: number; quiet?: boolean; housekeeping?: boolean }> {
   // Overnight the lobby is dark and the players beat slowly; touching the
   // database every five minutes would only keep it awake.
+  // Readiness alerts for coming events run even overnight (a 2 h warning
+  // for an 8 AM event lands at 6).
+  await preEventAlerts(now).catch((err) => console.error('[fleet] pre-event alerts failed', err));
   if (isQuietHour(now)) return { checked: 0, newOutages: 0, alerted: 0, quiet: true };
 
   // The active display list is cached in the live store for ten minutes:
@@ -567,8 +570,8 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
     const startsIn = new Date(o.startAt as Date).getTime() - now.getTime();
     const win = windows.find((w) => startsIn <= w.ms && startsIn > w.ms - 10 * 60_000);
     if (!win) continue;
-    const claim = await live().incr(`t:${o.tenantId}:evalert:${o.id}:${win.label}`, 48 * 3600);
-    if (claim !== 1) continue;
+    const claimKey = `t:${o.tenantId}:evalert:${o.id}:${win.label}`;
+    if (await live().get(claimKey)) continue;
     const targets = (o.targetDisplays as string[]) ?? [];
     const rows = await db.query.devices.findMany({ where: eq(devices.tenantId, o.tenantId) });
     const relevant = rows.filter((dv) => dv.kind === 'pi' && (targets.length === 0 || targets.includes(dv.displayId)));
@@ -582,6 +585,9 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
       return reason ? `${dv.name}: ${reason}` : null;
     }).filter((x): x is string => x !== null);
     if (notReady.length === 0) continue;
+    // Claimed only when there is something to say, so a transient miss
+    // does not spend the window.
+    if ((await live().incr(claimKey, 48 * 3600)) !== 1) continue;
     const { settings: s, name } = await tenantContext(o.tenantId);
     const to = parseEmailList(s?.alertEmails);
     if (to.length === 0) continue;

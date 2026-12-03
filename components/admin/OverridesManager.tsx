@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import type { OverrideContent, OverrideRecurrence } from '@/lib/db/schema';
+import { overrideInEffect } from '@/lib/overrides/schedule';
 
 export interface OverrideRow {
   id: string;
@@ -73,6 +74,7 @@ type Draft = {
   start: string;
   end: string;
   active: boolean;
+  revive?: boolean;
 };
 
 const blank: Draft = { name: '', kind: 'slides', slideIds: [], collectionId: '', url: '', refreshMin: 60, targetDisplays: [], priority: 50, startAt: '', endAt: '', recurring: false, days: [], start: '18:00', end: '20:00', active: true };
@@ -88,15 +90,17 @@ function toDraft(o: OverrideRow): Draft {
     startAt: toLocalInput(o.startAt), endAt: toLocalInput(o.endAt),
     recurring: !!o.recurrence, days: o.recurrence?.days ?? [], start: o.recurrence?.start ?? '18:00', end: o.recurrence?.end ?? '20:00',
     active: o.active,
+    revive: !!o.endedAt,
   };
 }
 
-function status(o: OverrideRow, now: number): { label: string; tone: 'live' | 'soon' | 'past' | 'off' } {
+function status(o: OverrideRow, now: number, zone: string): { label: string; tone: 'live' | 'soon' | 'past' | 'off' } {
   if (!o.active) return { label: 'Off', tone: 'off' };
   if (o.endedAt && new Date(o.endedAt).getTime() <= now) return { label: 'Ended', tone: 'past' };
   if (o.endAt && new Date(o.endAt).getTime() <= now) return { label: 'Over', tone: 'past' };
   if (o.startAt && new Date(o.startAt).getTime() > now) return { label: 'Scheduled', tone: 'soon' };
-  if (o.recurrence) return { label: 'Recurring', tone: 'live' };
+  const like = { ...o, startAt: o.startAt ? new Date(o.startAt) : null, endAt: o.endAt ? new Date(o.endAt) : null, endedAt: o.endedAt ? new Date(o.endedAt) : null, createdAt: new Date(o.createdAt) };
+  if (o.recurrence) return overrideInEffect(like, zone, new Date(now)) ? { label: 'Live now (recurring)', tone: 'live' } : { label: 'Recurring · not this hour', tone: 'soon' };
   return { label: 'Live now', tone: 'live' };
 }
 
@@ -120,6 +124,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
     setBusy(true);
     try {
       const body = {
+        revive: draft.revive === true,
         name: draft.name, kind: draft.kind, slideIds: draft.slideIds, collectionId: draft.collectionId || undefined, url: draft.url, refreshMin: draft.refreshMin,
         targetDisplays: draft.targetDisplays, priority: draft.priority,
         startAt: fromLocalInput(draft.startAt), endAt: fromLocalInput(draft.endAt),
@@ -176,8 +181,8 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
     }
   }
 
-  const live = rows.filter((o) => status(o, now).tone === 'live');
-  const upcoming = rows.filter((o) => status(o, now).tone === 'soon');
+  const live = rows.filter((o) => status(o, now, zone).tone === 'live');
+  const upcoming = rows.filter((o) => status(o, now, zone).tone === 'soon');
   const rest = rows.filter((o) => !live.includes(o) && !upcoming.includes(o));
 
   return (
@@ -293,7 +298,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1">
-              <Label>From (leave empty for right away)</Label>
+              <Label>From (leave empty for right away; your clock&rsquo;s time zone)</Label>
               <Input type="datetime-local" value={draft.startAt} onChange={(e) => setDraft({ ...draft, startAt: e.target.value })} />
             </div>
             <div className="space-y-1">
@@ -302,7 +307,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
             </div>
           </div>
           <div className="space-y-2">
-            <label className="flex items-center gap-2 text-sm"><Switch checked={draft.recurring} onCheckedChange={(v) => setDraft({ ...draft, recurring: v })} /> Only on certain days and hours (in {zone})</label>
+            <label className="flex items-center gap-2 text-sm"><Switch checked={draft.recurring} onCheckedChange={(v) => setDraft({ ...draft, recurring: v })} /> Only on certain days and hours (parish time, {zone})</label>
             {draft.recurring && (
               <div className="flex flex-wrap items-center gap-3 text-sm">
                 {DAYS.map((d, i) => (
@@ -333,7 +338,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
           ) : (
             <ul className="space-y-2">
               {(list as OverrideRow[]).map((o) => {
-                const st = status(o, now);
+                const st = status(o, now, zone);
                 return (
                   <li key={o.id} className="rounded-xl border border-navy/10 bg-white p-3 flex items-start justify-between gap-3 flex-wrap">
                     <div className="min-w-0">

@@ -1,6 +1,7 @@
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { overrides, settings, type Override, type OverrideContent, type OverrideRecurrence } from '@/lib/db/schema';
+import { collections, overrides, settings, slides, type Override, type OverrideContent, type OverrideRecurrence } from '@/lib/db/schema';
+import { inArray } from 'drizzle-orm';
 import { conflictsWith, validRecurrence } from './schedule';
 import { touchPubOverrides } from '@/lib/manifest/pointer';
 
@@ -43,15 +44,10 @@ export function parseOverrideInput(body: Record<string, unknown>, displayIds: st
     if (typeof body.collectionId !== 'string' || !UUID.test(body.collectionId)) return 'Choose a collection';
     content = { kind: 'collection', collectionId: body.collectionId };
   } else if (kind === 'url') {
-    const url = typeof body.url === 'string' ? body.url.trim() : '';
-    try {
-      const u = new URL(url);
-      if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error();
-    } catch {
-      return 'The web page address must start with https://';
-    }
+    const checked = checkWebPageUrl(typeof body.url === 'string' ? body.url : '');
+    if ('error' in checked) return checked.error;
     const refreshMin = Number(body.refreshMin);
-    content = { kind: 'url', url, refreshMin: Number.isFinite(refreshMin) && refreshMin >= 1 ? Math.min(1440, Math.round(refreshMin)) : 60 };
+    content = { kind: 'url', url: checked.url, refreshMin: Number.isFinite(refreshMin) && refreshMin >= 1 ? Math.min(1440, Math.round(refreshMin)) : 60 };
   } else {
     return 'Unknown override kind';
   }
@@ -74,21 +70,65 @@ export function parseOverrideInput(body: Record<string, unknown>, displayIds: st
   };
 }
 
+/**
+ * A web page a screen may show: https only, at most 2000 characters, and
+ * never this app itself (a frame of the admin or of another display is a
+ * recipe for a sandbox escape or a display-in-display loop).
+ */
+export function checkWebPageUrl(raw: string): { url: string } | { error: string } {
+  const url = raw.trim();
+  if (url.length > 2000) return { error: 'That address is too long' };
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return { error: 'The web page address must start with https://' };
+  }
+  if (u.protocol !== 'https:') return { error: 'The web page address must start with https://' };
+  const own = [process.env.NEXT_PUBLIC_APP_URL, process.env.AUTH_URL].filter((x): x is string => !!x).map((x) => { try { return new URL(x).host; } catch { return ''; } });
+  if (own.includes(u.host)) return { error: 'A screen cannot show this app itself; point it at the parish site or the Prayer Wall' };
+  return { url: u.href };
+}
+
+/** Refuse content that points at nothing of this tenant's. */
+export async function checkContentOwnership(tenantId: string, content: OverrideContent): Promise<string | null> {
+  if (content.kind === 'slides') {
+    const rows = await db.query.slides.findMany({ where: and(eq(slides.tenantId, tenantId), inArray(slides.id, content.slideIds)), columns: { id: true } });
+    if (rows.length === 0) return 'None of those slides belongs to this parish';
+    return null;
+  }
+  if (content.kind === 'collection') {
+    const row = await db.query.collections.findFirst({ where: and(eq(collections.tenantId, tenantId), eq(collections.id, content.collectionId)), columns: { id: true } });
+    return row ? null : 'That collection does not belong to this parish';
+  }
+  return null;
+}
+
 export async function tenantZone(tenantId: string): Promise<string> {
   const s = await db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { timezone: true } });
   return s?.timezone || 'UTC';
 }
 
 /** Insert or update; refuses a same-priority clash (OverrideConflict). */
-export async function saveOverride(tenantId: string, input: OverrideInput, by: string | null, id?: string): Promise<Override> {
+/** The overrides `input` would clash with (same priority, overlap, shared screens). */
+export async function findConflicts(tenantId: string, input: OverrideInput, id?: string, now = new Date()): Promise<Override[]> {
   const [zone, others] = await Promise.all([tenantZone(tenantId), db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId) })]);
-  const candidate = { id: id ?? 'new', name: input.name, priority: input.priority, startAt: input.startAt, endAt: input.endAt, recurrence: input.recurrence, active: input.active, endedAt: null, targetDisplays: input.targetDisplays, createdAt: new Date() };
-  const clash = conflictsWith(candidate, others, zone);
+  const candidate = { id: id ?? 'new', name: input.name, priority: input.priority, startAt: input.startAt, endAt: input.endAt, recurrence: input.recurrence, active: input.active, endedAt: null, targetDisplays: input.targetDisplays, createdAt: now };
+  return conflictsWith(candidate, others, zone, now);
+}
+
+/** Insert or update; refuses a same-priority clash (OverrideConflict) and
+ *  content that is not this tenant's. Editing an ended override keeps it
+ *  ended unless `revive` is set. */
+export async function saveOverride(tenantId: string, input: OverrideInput, by: string | null, id?: string, opts: { revive?: boolean } = {}): Promise<Override> {
+  const owner = await checkContentOwnership(tenantId, input.content);
+  if (owner) throw new Error(owner);
+  const clash = await findConflicts(tenantId, input, id);
   if (clash.length) throw new OverrideConflict(clash.map((o) => o.name));
   const values = { ...input, tenantId, updatedAt: new Date() };
   let row: Override | undefined;
   if (id) {
-    [row] = await db.update(overrides).set({ ...values, endedAt: null }).where(and(eq(overrides.id, id), eq(overrides.tenantId, tenantId))).returning();
+    [row] = await db.update(overrides).set(opts.revive ? { ...values, endedAt: null } : values).where(and(eq(overrides.id, id), eq(overrides.tenantId, tenantId))).returning();
   } else {
     [row] = await db.insert(overrides).values({ ...values, createdBy: by }).returning();
   }
@@ -108,6 +148,12 @@ export async function deleteOverride(tenantId: string, id: string): Promise<bool
   const rows = await db.delete(overrides).where(and(eq(overrides.id, id), eq(overrides.tenantId, tenantId))).returning({ id: overrides.id });
   if (rows.length) await touchPubOverrides(tenantId).catch(() => {});
   return rows.length > 0;
+}
+
+/** Any write to slides may change what an override shows; cheap when the
+ *  tenant has no overrides (one small read). */
+export async function afterSlideWrite(tenantId: string): Promise<void> {
+  await touchPubOverrides(tenantId).catch((err) => console.error('[overrides] touch after slide write failed', err));
 }
 
 export async function listOverrides(tenantId: string): Promise<Override[]> {

@@ -5,7 +5,7 @@ import { logAudit } from '@/lib/auth/session';
 import { db } from '@/lib/db/client';
 import { displays, slides } from '@/lib/db/schema';
 import type { GeneralContent } from '@/lib/db/schema';
-import { saveOverride } from '@/lib/overrides/store';
+import { saveOverride, findConflicts, endOverride, type OverrideInput } from '@/lib/overrides/store';
 
 /**
  * POST /api/overrides/emergency — one form, on every screen now.
@@ -27,13 +27,21 @@ export async function POST(req: Request) {
   const durationMin = Number(body.durationMin);
   const endAt = Number.isFinite(durationMin) && durationMin > 0 ? new Date(now.getTime() + Math.min(7 * 1440, durationMin) * 60_000) : null;
 
+  const ids = (await db.query.displays.findMany({ where: eq(displays.tenantId, tenant.id), columns: { id: true } })).map((d) => d.id);
+  const targets = Array.isArray(body.targetDisplays) ? body.targetDisplays.filter((x) => ids.includes(x)) : [];
+  // A new emergency replaces an emergency already up on the same screens;
+  // any other priority-100 clash is reported before anything is written.
+  const probe: OverrideInput = { name: `Emergency: ${headline}`, kind: 'slides', content: { kind: 'slides', slideIds: [] }, targetDisplays: targets, priority: 100, startAt: now, endAt, recurrence: null, active: true };
+  const clashes = await findConflicts(tenant.id, probe, undefined, now);
+  const keep = clashes.filter((c) => !c.name.startsWith('Emergency: '));
+  if (keep.length) return Response.json({ error: `Clashes with ${keep.map((c) => c.name).join(', ')} (priority 100 on the same screens). End it first.`, conflicts: keep.map((c) => c.name) }, { status: 409 });
+  for (const c of clashes) await endOverride(tenant.id, c.id, now);
+
   const content: GeneralContent = { templateType: 'general', headline, headlineSize: 'large', body: text ? `<p>${escapeHtml(text).replace(/\n+/g, '</p><p>')}</p>` : '', motionStyle: 'lineMask', textMode: 'light' };
   const [slide] = await db.insert(slides).values({
     tenantId: tenant.id, templateType: 'general', title: `Emergency: ${headline}`, content, contentLandscape: content,
     scheduleType: 'evergreen', active: true, weight: 1, priority: false, targetDisplays: [], createdBy: session?.user?.email ?? null, updatedBy: session?.user?.email ?? null,
   }).returning();
-  const ids = (await db.query.displays.findMany({ where: eq(displays.tenantId, tenant.id), columns: { id: true } })).map((d) => d.id);
-  const targets = Array.isArray(body.targetDisplays) ? body.targetDisplays.filter((x) => ids.includes(x)) : [];
   const row = await saveOverride(tenant.id, {
     name: `Emergency: ${headline}`, kind: 'slides', content: { kind: 'slides', slideIds: [slide.id] }, targetDisplays: targets,
     priority: 100, startAt: now, endAt, recurrence: null, active: true,

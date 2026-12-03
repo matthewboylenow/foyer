@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { touchPubSettings } from '@/lib/manifest/pointer';
+import { touchPubSettings, touchPubOverrides } from '@/lib/manifest/pointer';
 import { settings } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
@@ -61,8 +61,10 @@ export async function PATCH(req: Request) {
     .where(eq(settings.tenantId, tenant.id))
     .returning();
 
-  // Theme changes reach the screens through the manifest version.
+  // Theme changes reach the screens through the manifest version; a time
+  // zone change re-reads every recurring rule.
   if (updated?.updatedAt) await touchPubSettings(tenant.id, new Date(updated.updatedAt)).catch(() => {});
+  if ('timezone' in update) await touchPubOverrides(tenant.id).catch(() => {});
 
   return Response.json(updated);
 }

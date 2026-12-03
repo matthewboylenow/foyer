@@ -2,7 +2,9 @@ ALTER TYPE "slide_template" ADD VALUE IF NOT EXISTS 'external_url';
 --> statement-breakpoint
 ALTER TABLE "settings" ADD COLUMN "timezone" text DEFAULT 'UTC' NOT NULL;
 --> statement-breakpoint
-UPDATE "settings" SET "timezone" = 'America/New_York';
+-- The pilot parish (a single-tenant install) is in the Eastern US; any
+-- later tenant starts at UTC and sets its zone in Settings.
+UPDATE "settings" SET "timezone" = 'America/New_York' WHERE (SELECT count(*) FROM "tenants") = 1;
 --> statement-breakpoint
 ALTER TABLE "displays" ADD COLUMN "default_content" jsonb;
 --> statement-breakpoint

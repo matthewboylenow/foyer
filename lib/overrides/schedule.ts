@@ -6,7 +6,37 @@ import type { Override, OverrideRecurrence } from '@/lib/db/schema';
  * No database here, so every rule is unit-tested in isolation.
  */
 
-export type OverrideLike = Pick<Override, 'id' | 'name' | 'priority' | 'startAt' | 'endAt' | 'recurrence' | 'active' | 'endedAt' | 'targetDisplays' | 'createdAt'>;
+export type OverrideLike = Pick<Override, 'id' | 'priority' | 'startAt' | 'endAt' | 'recurrence' | 'active' | 'endedAt' | 'targetDisplays' | 'createdAt'> & { name?: string };
+
+/**
+ * The schedule of one active override, as kept in the pointer record so a
+ * heartbeat can decide "which override is on this screen right now" with
+ * no database (dates as ISO strings; JSON-safe).
+ */
+export interface CompactOverride {
+  id: string;
+  priority: number;
+  targetDisplays: string[];
+  startAt: string | null;
+  endAt: string | null;
+  endedAt: string | null;
+  recurrence: OverrideRecurrence | null;
+  createdAt: string;
+}
+
+export function compactOverride(o: OverrideLike): CompactOverride {
+  const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
+  return {
+    id: o.id, priority: o.priority, targetDisplays: (o.targetDisplays as string[] | null) ?? [],
+    startAt: iso(o.startAt), endAt: iso(o.endAt), endedAt: iso(o.endedAt),
+    recurrence: validRecurrence(o.recurrence) ? o.recurrence : null, createdAt: iso(o.createdAt) ?? new Date(0).toISOString(),
+  };
+}
+
+/** A compact override as the scheduling functions see it. */
+export function expand(c: CompactOverride): OverrideLike {
+  return { ...c, active: true, startAt: c.startAt ? new Date(c.startAt) : null, endAt: c.endAt ? new Date(c.endAt) : null, endedAt: c.endedAt ? new Date(c.endedAt) : null, createdAt: new Date(c.createdAt) };
+}
 
 /** How far ahead recurring rules are expanded into boundaries. */
 export const RECURRENCE_HORIZON_DAYS = 90;
@@ -79,8 +109,11 @@ export function expandRecurrence(o: OverrideLike, zone: string, from: Date, to: 
     } else {
       end = zonedTime(zone, p.y, p.m, p.d, eh, em);
     }
-    const s = start > lo ? start : lo;
-    const e = end < hi ? end : hi;
+    // Clip to the override's own window (a real limit), never to the query
+    // range: callers that need "occurrences touching [from,to)" get the
+    // whole occurrence, so its edges are stable whatever `from` is.
+    const s = winStart && start < winStart ? winStart : start;
+    const e = winEnd && end > winEnd ? winEnd : end;
     if (s < e && end > lo && start < hi) out.push({ start: s, end: e });
   }
   // Dedupe (the day walk can visit the same local day twice around DST).
@@ -117,28 +150,42 @@ export function activeOverrideFor<T extends OverrideLike>(all: T[], displayId: s
   return live[0] ?? null;
 }
 
-/** Instants at which some override's effect may start or stop, within the
- *  horizon: these become version boundaries (lib/manifest/pointer.ts). */
-export function overrideBoundaries(all: OverrideLike[], zone: string, from: Date): number[] {
-  const to = new Date(from.getTime() + RECURRENCE_HORIZON_DAYS * DAY_MS);
-  const out = new Set<number>();
+/** The next instant after `now` at which some override's effect on this
+ *  display starts or stops (null when none within the horizon). For the
+ *  dashboard only: versions move at heartbeat time, not at boundaries. */
+export function nextOverrideChange(all: OverrideLike[], displayId: string, zone: string, now: Date): Date | null {
+  const to = new Date(now.getTime() + RECURRENCE_HORIZON_DAYS * DAY_MS);
+  let best: number | null = null;
+  const consider = (t: number | null | undefined) => {
+    if (t === null || t === undefined || t <= now.getTime()) return;
+    if (best === null || t < best) best = t;
+  };
   for (const o of all) {
-    if (!o.active) continue;
-    if (o.endedAt) out.add(new Date(o.endedAt).getTime());
+    if (!o.active || !targetsDisplay(o, displayId)) continue;
+    if (o.endedAt) continue;
     if (o.recurrence) {
-      for (const x of expandRecurrence(o, zone, new Date(from.getTime() - DAY_MS), to)) {
-        out.add(x.start.getTime());
-        out.add(x.end.getTime());
+      for (const x of expandRecurrence(o, zone, new Date(now.getTime() - DAY_MS), to)) {
+        consider(x.start.getTime());
+        consider(x.end.getTime());
       }
     } else {
-      if (o.startAt) out.add(new Date(o.startAt).getTime());
-      if (o.endAt) out.add(new Date(o.endAt).getTime());
+      consider(o.startAt ? new Date(o.startAt).getTime() : null);
+      consider(o.endAt ? new Date(o.endAt).getTime() : null);
     }
   }
-  return [...out].filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  return best === null ? null : new Date(best);
 }
 
-function windowsOverlap(a: OverrideLike, b: OverrideLike, zone: string): boolean {
+/** The end of the occurrence of `o` that contains `at` (recurring), else
+ *  the window end; null when open-ended. */
+export function occurrenceEndAt(o: OverrideLike, zone: string, at: Date): Date | null {
+  if (o.endedAt) return new Date(o.endedAt);
+  if (!o.recurrence) return o.endAt ? new Date(o.endAt) : null;
+  const occ = expandRecurrence(o, zone, new Date(at.getTime() - DAY_MS), new Date(at.getTime() + DAY_MS)).find((x) => x.start <= at && at < x.end);
+  return occ ? occ.end : (o.endAt ? new Date(o.endAt) : null);
+}
+
+function windowsOverlap(a: OverrideLike, b: OverrideLike, zone: string, now: Date): boolean {
   const aS = a.startAt ? new Date(a.startAt).getTime() : -Infinity;
   const aE = (a.endedAt ?? a.endAt) ? new Date((a.endedAt ?? a.endAt) as Date).getTime() : Infinity;
   const bS = b.startAt ? new Date(b.startAt).getTime() : -Infinity;
@@ -147,7 +194,7 @@ function windowsOverlap(a: OverrideLike, b: OverrideLike, zone: string): boolean
   if (!a.recurrence && !b.recurrence) return true;
   // With a rule on either side, compare actual occurrences over the shared
   // window (bounded to the horizon).
-  const lo = new Date(Math.max(aS, bS, Date.now() - DAY_MS));
+  const lo = new Date(Math.max(aS, bS, now.getTime() - DAY_MS));
   const hi = new Date(Math.min(aE, bE, lo.getTime() + RECURRENCE_HORIZON_DAYS * DAY_MS));
   const occ = (o: OverrideLike) => (o.recurrence ? expandRecurrence(o, zone, lo, hi) : [{ start: lo, end: hi }]);
   for (const x of occ(a)) for (const y of occ(b)) if (x.start < y.end && y.start < x.end) return true;
@@ -157,7 +204,7 @@ function windowsOverlap(a: OverrideLike, b: OverrideLike, zone: string): boolean
 /** Overrides that clash with `candidate`: same priority, overlapping
  *  effect, a shared target. Different priorities never clash (the higher
  *  simply wins). */
-export function conflictsWith<T extends OverrideLike>(candidate: OverrideLike, others: T[], zone: string): T[] {
+export function conflictsWith<T extends OverrideLike>(candidate: OverrideLike, others: T[], zone: string, now: Date = new Date()): T[] {
   return others.filter((o) => {
     if (o.id === candidate.id || !o.active || !candidate.active) return false;
     if (o.priority !== candidate.priority) return false;
@@ -165,7 +212,7 @@ export function conflictsWith<T extends OverrideLike>(candidate: OverrideLike, o
     const tb = (o.targetDisplays as string[]) ?? [];
     const shared = ta.length === 0 || tb.length === 0 || ta.some((d) => tb.includes(d));
     if (!shared) return false;
-    return windowsOverlap(candidate, o, zone);
+    return windowsOverlap(candidate, o, zone, now);
   });
 }
 

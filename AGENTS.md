@@ -54,14 +54,19 @@ changed file must get a new name (already the rule for `public/media`).
 
 ## Overrides and default content
 
-Overrides (`lib/overrides`) are live: they are inputs to the version
-document through the pointer record's `overridesVersion` and the override
-boundaries, never through the snapshot. Anything that changes what an
+Overrides (`lib/overrides`) are live: the pointer record carries their
+compact schedules and a fingerprint of their content (rows plus the
+slides they show), never the snapshot. The heartbeat picks the winner
+for a display *at that instant* (`versionDocFor` → `overrideId`), so an
+override starts and stops within a minute whatever the boundaries say;
+boundaries are only for dated slides. Anything that changes what an
 override shows (its row, a slide it references, the tenant time zone)
-must end with `touchPubOverrides(tenantId)`. The builder applies the
-winner in `buildManifestFromNeon`; the player knows nothing about
-overrides, it just plays the manifest. Recurring rules are evaluated in
-the tenant's `settings.timezone`; never in the server's zone.
+must end with `touchPubOverrides(tenantId)` (slide writes go through
+`afterSlideWrite`). The builder applies the override named by the
+document and falls back to the default content if it resolves to nothing.
+Recurring rules are evaluated in the tenant's `settings.timezone`; never
+in the server's zone. A web page a screen shows is https and never this
+app itself (`checkWebPageUrl`).
 
 ## Media files
 

@@ -243,11 +243,14 @@ A command is a Redis hash with an explicit state:
 
 ### 2.4 Versioned, immutable manifests
 
-The manifest is a pure function of a **version document**: `{snapshotId,
-displayId, orientation, displayActive, settingsUpdatedAt, overridesHash,
-defaultContent, boundary}` where `boundary` is the most recent schedule
-boundary in the past (from the publish-time zset of every dated slide and
-override start/end). `version = sha256(canonical JSON)`. Every input that
+The manifest is a pure function of a **version document**: `{schema,
+snapshotId, displayId, orientation, displayActive, settingsUpdatedAt,
+overrides (fingerprint), overrideId (the winner for this display at the
+time of hashing), defaultContent, boundary, quiet}` where `boundary` is the
+most recent dated-slide boundary in the past (from the snapshot). The
+override winner is computed at heartbeat time from the compact schedules
+kept in the pointer record, so no boundary bookkeeping decides when an
+override is on. `version = sha256(canonical JSON)[0..16]`. Every input that
 changes the content is in the hash; nothing else is. Upcoming dated
 slides are included in full with their windows (the device decides what to
 prefetch), so the manifest does not depend on "today".
@@ -523,9 +526,11 @@ Status (2026-12-03): PR 1 to PR 5 merged and in production; PR 6 open.
 - PR 6 `overrides`: `overrides` table (kind slides/collection/url,
   targets, priority, window, weekly rule in the tenant's `settings.timezone`,
   manual end), conflict refusal at save, `touchPubOverrides` folding the
-  fingerprint (rows + referenced live slides) and expanded boundaries into
-  the pointer (schema 3, `overrides` and `defaultContent` in the version
-  document); builder applies the winner or the display's default web page;
+  fingerprint (rows + referenced live slides) and the compact schedules
+  into the pointer (schema 3; `overrides`, `overrideId` and
+  `defaultContent` in the version document; the winner is chosen at
+  heartbeat time); builder applies the named override (empty → default
+  content) or the display's default web page;
   `external_url` template (iframe in the canvas, reachability fallback);
   Admin → Overrides with the emergency form and "End now"; Displays card
   shows the override in effect and the next scheduled change, and sets a

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { and, eq, inArray, like, notInArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { afterSlideWrite } from '@/lib/overrides/store';
 import { collections, slides } from '@/lib/db/schema';
 import type { GeneralContent, Slide, WelcomeQuoteContent } from '@/lib/db/schema';
 import { logAudit } from '@/lib/auth/session';
@@ -397,6 +398,8 @@ export async function upsertSlides(
     published = true;
   }
 
+  // An override may be showing one of these slides.
+  await afterSlideWrite(tenantId);
   return { source, results, pruned, summary, published };
 }
 

@@ -1,7 +1,7 @@
 import { desc, eq, inArray, or } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { overrides, playlistSnapshots, settings, slides } from '@/lib/db/schema';
-import { overrideBoundaries, overridesFingerprint } from '@/lib/overrides/schedule';
+import { activeOverrideFor, compactOverride, expand, overridesFingerprint, type CompactOverride } from '@/lib/overrides/schedule';
 import { live } from '@/lib/live';
 import { sha256Hex } from './sha256';
 
@@ -35,9 +35,12 @@ export interface PubRecord {
   settingsUpdatedAt: string;
   /** Epoch ms of every dated slide start/end in the snapshot, sorted ascending. */
   boundaries: number[];
-  /** Fingerprint of the tenant's overrides (lib/overrides/schedule.ts); '' when none. */
+  /** Fingerprint of the tenant's overrides and the slides they show; '' when none. */
   overridesVersion?: string;
-  /** The tenant's IANA time zone at the time the record was built. */
+  /** The schedules of the active overrides, so a heartbeat can pick the
+   *  winner for a display at that instant without a database. */
+  overrides?: CompactOverride[];
+  /** The tenant's IANA time zone (recurring rules are read in it). */
   timezone?: string;
 }
 
@@ -68,6 +71,8 @@ export interface VersionDoc {
   quiet: string;
   /** PubRecord.overridesVersion. */
   overrides: string;
+  /** The override in effect for this display at the time of hashing ('' = none). */
+  overrideId: string;
   /** The display's default content (canonical JSON) or ''. */
   defaultContent: string;
 }
@@ -111,8 +116,13 @@ export function versionDocFor(
   pub: PubRecord,
   now: Date,
 ): VersionDoc {
+  // The winner at `now`, from the compact schedules: this is what makes an
+  // override start and stop on time (within a heartbeat), independent of
+  // boundaries or when the pointer was last rebuilt.
+  const winner = pub.overrides?.length ? activeOverrideFor(pub.overrides.map(expand), display.id, pub.timezone || 'UTC', now) : null;
   return {
     overrides: pub.overridesVersion ?? '',
+    overrideId: winner?.id ?? '',
     defaultContent: display.defaultContent ? JSON.stringify(display.defaultContent) : '',
     snapshotId: pub.snapshotId,
     displayId: display.id,
@@ -130,6 +140,7 @@ export function canonicalDoc(doc: VersionDoc): string {
   return JSON.stringify({
     schema: doc.schema,
     overrides: doc.overrides,
+    overrideId: doc.overrideId,
     defaultContent: doc.defaultContent,
     snapshotId: doc.snapshotId,
     displayId: doc.displayId,
@@ -173,12 +184,28 @@ export async function buildPubRecord(tenantId: string, snapshotId?: string): Pro
     : await db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.tenantId, tenantId), orderBy: [desc(playlistSnapshots.publishedAt)] });
   if (!snap || snap.tenantId !== tenantId) return null;
   const [s, ov] = await Promise.all([
-    db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { updatedAt: true, timezone: true } }),
+    db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { updatedAt: true } }),
+    overrideFields(tenantId),
+  ]);
+  return {
+    snapshotId: snap.id,
+    publishedAt: new Date(snap.publishedAt).toISOString(),
+    publishedBy: snap.publishedBy,
+    reason: snap.reason,
+    settingsUpdatedAt: s?.updatedAt ? new Date(s.updatedAt).toISOString() : '',
+    boundaries: boundariesOf(snap.slides),
+    ...ov,
+  };
+}
+
+/** The override-related fields of a record, built from Neon without
+ *  touching the snapshot (overrides, their slides, the time zone). */
+export async function overrideFields(tenantId: string): Promise<Pick<PubRecord, 'overridesVersion' | 'overrides' | 'timezone'>> {
+  const [s, ov] = await Promise.all([
+    db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { timezone: true } }),
     db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId) }),
   ]);
-  const zone = s?.timezone || 'UTC';
   const live = ov.filter((o) => o.active);
-  // Slide overrides read live slide rows, so those rows are inputs too.
   const slideIds = live.flatMap((o) => (o.content.kind === 'slides' ? o.content.slideIds : []));
   const collectionIds = live.flatMap((o) => (o.content.kind === 'collection' ? [o.content.collectionId] : []));
   const refs = slideIds.length || collectionIds.length
@@ -188,30 +215,23 @@ export async function buildPubRecord(tenantId: string, snapshotId?: string): Pro
       })
     : [];
   const fingerprint = [overridesFingerprint(live), ...refs.map((r) => `s:${r.id}:${new Date(r.updatedAt).getTime()}:${r.active ? 1 : 0}`).sort()].join('|');
-  return {
-    snapshotId: snap.id,
-    publishedAt: new Date(snap.publishedAt).toISOString(),
-    publishedBy: snap.publishedBy,
-    reason: snap.reason,
-    settingsUpdatedAt: s?.updatedAt ? new Date(s.updatedAt).toISOString() : '',
-    boundaries: [...new Set([...boundariesOf(snap.slides), ...overrideBoundaries(live, zone, new Date())])].sort((a, b) => a - b),
-    overridesVersion: live.length ? fingerprint : '',
-    timezone: zone,
-  };
+  return { overridesVersion: live.length ? fingerprint : '', overrides: live.map(compactOverride), timezone: s?.timezone || 'UTC' };
 }
 
 /**
- * Overrides changed (saved, ended, deleted): rebuild the record for the
- * current snapshot so the fingerprint and boundaries move and every
- * display's version with them. Overrides are live, not staged.
+ * Overrides changed (saved, ended, deleted; a slide one shows was edited;
+ * the time zone moved): refresh only the override fields of the current
+ * record, re-reading it right before the write so a publish landing in
+ * between is kept. Overrides are live, not staged. Cheap: never reads the
+ * snapshot, and a tenant with no overrides and none before writes nothing.
  */
 export async function touchPubOverrides(tenantId: string): Promise<void> {
+  const fields = await overrideFields(tenantId);
   const cur = await getPubRecord(tenantId);
-  const fresh = await buildPubRecord(tenantId, cur?.snapshotId);
-  if (!fresh) return;
-  await live().set(pubKey(tenantId), JSON.stringify(fresh));
+  if (!cur) return; // nothing published yet: nothing for an override to replace
+  if ((cur.overridesVersion ?? '') === fields.overridesVersion && (cur.timezone ?? 'UTC') === fields.timezone && JSON.stringify(cur.overrides ?? []) === JSON.stringify(fields.overrides)) return;
+  await live().set(pubKey(tenantId), JSON.stringify({ ...cur, ...fields }));
 }
-
 /** Write the pointer (last step of a publish). Pushes the previous record
  *  onto the history for rollback. */
 export async function setPubRecord(tenantId: string, record: PubRecord): Promise<void> {
@@ -266,11 +286,12 @@ export async function repairPubRecord(tenantId: string): Promise<'ok' | 'rebuilt
     await live().set(pubKey(tenantId), JSON.stringify({ ...cur, settingsUpdatedAt: neonSettings }));
     return 'settings';
   }
-  // Overrides: a lost touch, or a recurring rule whose 90-day horizon has
-  // moved on, shows up as a different fingerprint or boundary list.
-  const fresh = await buildPubRecord(tenantId, cur.snapshotId);
-  if (fresh && (fresh.overridesVersion !== (cur.overridesVersion ?? '') || fresh.boundaries.join() !== cur.boundaries.join())) {
-    await live().set(pubKey(tenantId), JSON.stringify({ ...cur, overridesVersion: fresh.overridesVersion, boundaries: fresh.boundaries, timezone: fresh.timezone }));
+  // Overrides: a lost touch shows up as different override fields. These
+  // are a function of the data alone, so an unchanged tenant is 'ok' hour
+  // after hour.
+  const fields = await overrideFields(tenantId);
+  if ((cur.overridesVersion ?? '') !== fields.overridesVersion || (cur.timezone ?? 'UTC') !== fields.timezone || JSON.stringify(cur.overrides ?? []) !== JSON.stringify(fields.overrides)) {
+    await live().set(pubKey(tenantId), JSON.stringify({ ...cur, ...fields }));
     return 'settings';
   }
   return 'ok';

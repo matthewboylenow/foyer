@@ -32,12 +32,13 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   const input = parseOverrideInput(body, ids);
   if (typeof input === 'string') return Response.json({ error: input }, { status: 400 });
   try {
-    const row = await saveOverride(g.tenant.id, input, g.session?.user?.email ?? null, id);
+    const row = await saveOverride(g.tenant.id, input, g.session?.user?.email ?? null, id, { revive: body.revive === true });
     await logAudit({ tenantId: g.tenant.id, userId: g.session?.user?.id, userEmail: g.session?.user?.email ?? undefined, action: 'override.update', targetType: 'override', targetId: id, metadata: { name: row.name, priority: row.priority } });
     return Response.json(row, { headers: NO_STORE });
   } catch (err) {
     if (err instanceof OverrideConflict) return Response.json({ error: `Clashes with ${err.names.join(', ')} (same priority, overlapping time, shared screens).`, conflicts: err.names }, { status: 409 });
     if (err instanceof Error && err.message === 'Not found') return Response.json({ error: 'Not found' }, { status: 404 });
+    if (err instanceof Error && /belong/.test(err.message)) return Response.json({ error: err.message }, { status: 400 });
     throw err;
   }
 }

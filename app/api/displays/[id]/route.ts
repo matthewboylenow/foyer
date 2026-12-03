@@ -7,6 +7,7 @@ import { invalidateDeviceCache } from '@/lib/devices/auth';
 import { forgetDevice } from '@/lib/live/state';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
+import { checkWebPageUrl } from '@/lib/overrides/store';
 
 export async function PATCH(
   req: Request,
@@ -40,14 +41,10 @@ export async function PATCH(
     const dc = body.defaultContent as { kind?: string; url?: string; refreshMin?: number } | null;
     if (!dc || dc.kind === 'playlist') update.defaultContent = null;
     else if (dc.kind === 'url' && typeof dc.url === 'string') {
-      try {
-        const u = new URL(dc.url.trim());
-        if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error();
-        const refreshMin = Number(dc.refreshMin);
-        update.defaultContent = { kind: 'url', url: u.href, refreshMin: Number.isFinite(refreshMin) && refreshMin >= 1 ? Math.min(1440, Math.round(refreshMin)) : 60 };
-      } catch {
-        return Response.json({ error: 'The web page address must start with https://' }, { status: 400 });
-      }
+      const checked = checkWebPageUrl(dc.url);
+      if ('error' in checked) return Response.json({ error: checked.error }, { status: 400 });
+      const refreshMin = Number(dc.refreshMin);
+      update.defaultContent = { kind: 'url', url: checked.url, refreshMin: Number.isFinite(refreshMin) && refreshMin >= 1 ? Math.min(1440, Math.round(refreshMin)) : 60 };
     } else return Response.json({ error: 'Bad default content' }, { status: 400 });
   }
 

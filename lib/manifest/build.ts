@@ -2,7 +2,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { displays, media, overrides, playlistSnapshots, settings, slides as slidesTable } from '@/lib/db/schema';
 import type { DisplayDefaultContent, Override } from '@/lib/db/schema';
-import { activeOverrideFor } from '@/lib/overrides/schedule';
+
 import type { SlideContent, SlideOrientation, SnapshotSlide } from '@/lib/db/schema';
 import type { EligibleSlide } from '@/lib/db/queries';
 import { live } from '@/lib/live';
@@ -45,8 +45,9 @@ export interface Manifest {
   /** Every media URL the slides (current and upcoming) reference, with the
    *  content hash and size when known (a Pi stores files by hash). */
   media: { url: string; sha256?: string; bytes?: number; ext?: string }[];
-  /** The override in effect for this version, if any (for the dashboard). */
-  override: { id: string; name: string; priority: number; endsAt: string | null } | null;
+  /** The override in effect for this version, if any (for the dashboard).
+   *  `empty` means it resolved to no slides and the default content plays. */
+  override: { id: string; name: string; priority: number; endsAt: string | null; empty?: boolean } | null;
   /** What the display shows when no override applies. */
   defaultKind: 'playlist' | 'url';
 }
@@ -82,11 +83,12 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
     db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.id, doc.snapshotId) }),
   ]);
   if (!display || !snap || snap.tenantId !== display.tenantId) return null;
-  const [tenantSettings, allOverrides] = await Promise.all([
+  const [tenantSettings, override] = await Promise.all([
     db.query.settings.findFirst({ where: eq(settings.tenantId, display.tenantId) }),
-    db.query.overrides.findMany({ where: and(eq(overrides.tenantId, display.tenantId), eq(overrides.active, true)) }),
+    doc.overrideId
+      ? db.query.overrides.findFirst({ where: and(eq(overrides.id, doc.overrideId), eq(overrides.tenantId, display.tenantId), eq(overrides.active, true)) })
+      : Promise.resolve(undefined),
   ]);
-  const zone = tenantSettings?.timezone || 'UTC';
 
   // "Now" for schedule purposes is the instant just after the version's
   // boundary: the eligible set is constant between two boundaries, so this
@@ -111,15 +113,26 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
   const takeover = current.filter((s) => s.priority);
   let playing = takeover.length > 0 ? takeover : current;
 
-  // An override in effect replaces the playlist; otherwise a display whose
-  // default content is a web page shows that page.
-  const override = doc.active ? activeOverrideFor(allOverrides, display.id, zone, at) : null;
+  // The override named by the version document (chosen at heartbeat time
+  // from the pointer's compact schedules) replaces the playlist; otherwise a
+  // display whose default content is a web page shows that page. An
+  // override that resolves to nothing (every slide inactive, wrong
+  // orientation, foreign ids) falls through to the default rather than a
+  // blank screen, and says so.
   const defaultContent = (display.defaultContent ?? null) as DisplayDefaultContent | null;
   let overrideMeta: Manifest['override'] = null;
-  if (override) {
-    playing = await overrideSlides(override, display.tenantId, orientation, at);
-    overrideMeta = { id: override.id, name: override.name, priority: override.priority, endsAt: overrideEndsAt(override) };
-  } else if (defaultContent?.kind === 'url' && doc.active) {
+  let applied = false;
+  if (override && doc.active) {
+    const chosen = await overrideSlides(override, display.tenantId, orientation, at);
+    if (chosen.length > 0) {
+      playing = chosen;
+      applied = true;
+      overrideMeta = { id: override.id, name: override.name, priority: override.priority, endsAt: overrideEndsAt(override), empty: false };
+    } else {
+      overrideMeta = { id: override.id, name: override.name, priority: override.priority, endsAt: overrideEndsAt(override), empty: true };
+    }
+  }
+  if (!applied && defaultContent?.kind === 'url' && doc.active) {
     playing = [urlSlide(`default:${display.id}`, 'Web page', defaultContent.url, defaultContent.refreshMin, at)];
   }
 
