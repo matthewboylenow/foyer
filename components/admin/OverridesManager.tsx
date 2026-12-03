@@ -297,7 +297,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
               <Input type="datetime-local" value={draft.startAt} onChange={(e) => setDraft({ ...draft, startAt: e.target.value })} />
             </div>
             <div className="space-y-1">
-              <Label>Until (leave empty for "until I end it")</Label>
+              <Label>Until (leave empty for &ldquo;until I end it&rdquo;)</Label>
               <Input type="datetime-local" value={draft.endAt} onChange={(e) => setDraft({ ...draft, endAt: e.target.value })} />
             </div>
           </div>

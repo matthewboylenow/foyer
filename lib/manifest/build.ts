@@ -118,7 +118,7 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
   let overrideMeta: Manifest['override'] = null;
   if (override) {
     playing = await overrideSlides(override, display.tenantId, orientation, at);
-    overrideMeta = { id: override.id, name: override.name, priority: override.priority, endsAt: overrideEndsAt(override, at) };
+    overrideMeta = { id: override.id, name: override.name, priority: override.priority, endsAt: overrideEndsAt(override) };
   } else if (defaultContent?.kind === 'url' && doc.active) {
     playing = [urlSlide(`default:${display.id}`, 'Web page', defaultContent.url, defaultContent.refreshMin, at)];
   }
@@ -236,7 +236,7 @@ async function overrideSlides(o: Override, tenantId: string, orientation: SlideO
 }
 
 /** When the override stops applying after `at` (null = until ended by hand). */
-function overrideEndsAt(o: Override, at: Date): string | null {
+function overrideEndsAt(o: Override): string | null {
   if (o.endedAt) return new Date(o.endedAt).toISOString();
   if (!o.recurrence) return o.endAt ? new Date(o.endAt).toISOString() : null;
   // Recurring: the end of the occurrence that contains `at` is a boundary
