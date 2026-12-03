@@ -1,3 +1,4 @@
+import type { HealthHour } from './store';
 import { live } from './index';
 import type { DisplayViewport } from '@/lib/db/schema';
 import type { AgentInfo, AgentCommand } from '@/lib/db/schema';
@@ -32,6 +33,8 @@ const k = {
   cache: (tenantId: string, name: string) => `t:${tenantId}:c:${name}`,
   devAgent: (d: DeviceScope) => `t:${d.tenantId}:dev:${d.deviceId}:agent`,
   devCmdLegacy: (d: DeviceScope) => `t:${d.tenantId}:dev:${d.deviceId}:cmdslot`,
+  /** Hourly health detail, `hour` = YYYY-MM-DDTHH (UTC). */
+  devHealth: (d: DeviceScope, hour: string) => `t:${d.tenantId}:dev:${d.deviceId}:h:${hour}:health`,
 };
 
 /** Scope for per-device keys (enrolled devices). */
@@ -304,7 +307,21 @@ export async function checkinDevice(scope: DeviceScope, info: AgentInfo, now = n
     ttlSec: DAY,
   });
   const prev = parseAgent(r.prev);
+  if (!r.limited) {
+    // Hourly health detail (25 h TTL); the daily rollup turns it into one Neon row.
+    const throttled = typeof info.throttled === 'string' && /^0x0*[1-9a-f]/i.test(info.throttled);
+    void live()
+      .healthTick(k.devHealth(scope, now.toISOString().slice(0, 13)), { tempC: typeof info.cpuTempC === 'number' ? info.cpuTempC : null, throttled }, 25 * 3600)
+      .catch(() => {});
+  }
   return { limited: r.limited, first: r.first, storedAgentVersion: prev?.info.agentVersion ?? null };
+}
+
+/** The 24 hourly health hashes of one UTC day (YYYY-MM-DD), oldest first. */
+export async function getDeviceHealthHours(scope: DeviceScope, day: string): Promise<(HealthHour | null)[]> {
+  const keys = Array.from({ length: 24 }, (_, h) => k.devHealth(scope, `${day}T${String(h).padStart(2, '0')}`));
+  const rows = await live().hgetallMany(keys);
+  return rows.map((r) => (r && r.beats !== undefined ? (r as unknown as HealthHour) : null));
 }
 
 export async function getDeviceLive(scope: DeviceScope): Promise<AgentLive | null> {

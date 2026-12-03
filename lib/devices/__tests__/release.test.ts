@@ -46,7 +46,7 @@ describe('signed release manifests', () => {
   it('reads the agent version from the script and hashes the real files', async () => {
     expect(versionFromScript('#!/bin/bash\nAGENT_VERSION="2.1.0"\n')).toBe('2.1.0');
     const m = await buildManifest();
-    expect(m.files.map((f) => f.path)).toEqual(['/pi/foyer-agent.sh', '/pi/install.sh', '/pi/foyer-media-server.py']);
+    expect(m.files.map((f) => f.path)).toEqual(['/pi/foyer-agent.sh', '/pi/install.sh', '/pi/foyer-media-server.py', '/pi/foyer-cec.sh']);
     expect(m.files.every((f) => /^[0-9a-f]{64}$/.test(f.sha256) && f.bytes > 1000)).toBe(true);
     expect(m.version).toMatch(/^\d+\.\d+\.\d+$/);
   });

@@ -18,6 +18,7 @@
 #   /var/lib/foyer/media      the media store (hash-named, verified; state.json)
 #   foyer-agent.sh --sync-media   fetch the current playlist's media (run via systemd-run)
 #   foyer-media-server.py     ships in the signed release; a change to it needs an AGENT_VERSION bump
+#   foyer-cec.sh              optional HDMI-CEC timer (local.env FOYER_CEC_*), also in the release
 #   /etc/foyer/agent.token    agent credential (0600, root)
 #   /etc/foyer/player.key     player credential (0600, root; read by the kiosk launcher)
 #   /etc/foyer/release.pub    Ed25519 public key that signs releases
@@ -27,7 +28,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.2.1"
+AGENT_VERSION="2.3.0"
 
 # Overridable for the test harness (lib/pi/__tests__/agent-sync.test.ts).
 ETC="${FOYER_ETC:-/etc/foyer}"
@@ -228,6 +229,11 @@ fi
 foyer_host="$(echo "$FOYER_URL" | sed -E 's#^https?://##; s#/.*##')"
 foyer_ms="$(ping -c 3 -i 0.2 -W 2 "$foyer_host" 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')"
 tailscale_ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+# DNS: how long the resolver takes for Foyer's host (ms).
+dns_ms=""
+if command -v getent >/dev/null; then
+  t0=$(date +%s%3N); getent hosts "$foyer_host" >/dev/null 2>&1 && dns_ms=$(( $(date +%s%3N) - t0 ))
+fi
 resolution_v=""
 if command -v wlr-randr >/dev/null; then
   user_uid="$(id -u "$FOYER_USER" 2>/dev/null || echo 1000)"
@@ -242,8 +248,8 @@ payload="$(jq -n \
   --argjson chromiumRunning "$chromium_v" --arg chromiumVersion "$chromium_ver" \
   --arg linkType "$link_v" --arg ssid "$ssid_v" --arg signalDbm "$signal_v" \
   --arg tailscaleIp "$tailscale_ip" --arg rotation "$FOYER_ROTATE" --arg resolution "$resolution_v" \
-  --arg gatewayMs "$gateway_ms" --arg foyerMs "$foyer_ms" --arg lossPct "$loss_v" \
-  '{agentVersion:$agentVersion, hostname:$hostname, ip:$ip, model:$model, os:$os,
+  --arg gatewayMs "$gateway_ms" --arg foyerMs "$foyer_ms" --arg lossPct "$loss_v" --arg dnsMs "$dns_ms" \
+  '{agentVersion:$agentVersion, dnsMs:($dnsMs|tonumber? // null), hostname:$hostname, ip:$ip, model:$model, os:$os,
     uptimeSec:($uptimeSec|tonumber? // 0), cpuTempC:($cpuTempC|tonumber? // null),
     memUsedPct:($memUsedPct|tonumber? // null), diskUsedPct:($diskUsedPct|tonumber? // null),
     throttled:$throttled, chromiumRunning:$chromiumRunning, chromiumVersion:$chromiumVersion,
@@ -251,6 +257,11 @@ payload="$(jq -n \
     tailscaleIp:$tailscaleIp, rotation:($rotation|tonumber? // null), resolution:$resolution,
     gatewayMs:($gatewayMs|tonumber? // null), foyerMs:($foyerMs|tonumber? // null),
     lossPct:($lossPct|tonumber? // null)}')"
+
+# The CEC timer's last result rides along (see foyer-cec.sh).
+if [[ -s "$VAR/cec.state" ]]; then
+  payload="$(jq -cn --argjson p "$payload" --slurpfile c "$VAR/cec.state" '$p + ($c[0] | {cecLastAction, cecLastAt, cecLastOk} | with_entries(select(.value != null)))' 2>/dev/null || echo "$payload")"
+fi
 
 # Media store state rides along (see sync_media).
 if [[ -s "$MEDIA_STATE" ]]; then
@@ -304,6 +315,20 @@ else
   cmd_id=""
   cmd_type="$(echo "$reply" | jq -r '.command // empty' 2>/dev/null || true)"
   cmd_args="$(echo "$reply" | jq -c '{code: (.code // empty)}' 2>/dev/null || echo '{}')"
+fi
+# Device settings from the dashboard travel in the reply; they live in
+# local.env so updates never lose them.
+if enrolled; then
+  cfg="$(echo "$reply" | jq -c '.config // {}' 2>/dev/null || echo '{}')"
+  m="$(echo "$cfg" | jq -r 'if .maintenance == true then "1" else "0" end')"; set_local FOYER_MAINTENANCE "$m"
+  if [[ "$(echo "$cfg" | jq -r '.cec.enabled // false')" == "true" ]]; then
+    on="$(echo "$cfg" | jq -r '.cec.on // empty')"; off="$(echo "$cfg" | jq -r '.cec.off // empty')"
+    if [[ "$on" =~ ^[0-2][0-9]:[0-5][0-9]$ && "$off" =~ ^[0-2][0-9]:[0-5][0-9]$ ]]; then
+      set_local FOYER_CEC_ENABLED 1; set_local FOYER_CEC_ON "$on"; set_local FOYER_CEC_OFF "$off"
+    fi
+  else
+    set_local FOYER_CEC_ENABLED 0
+  fi
 fi
 kick_media_sync "$(echo "$reply" | jq -r '.version // empty' 2>/dev/null || true)"
 
@@ -415,6 +440,9 @@ do_update() {
   stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "cannot stage in /usr/local/bin"; rm -rf "$tmp"; return; }
   if ! { cp "$tmp/foyer-agent.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-agent.sh; }; then
     finish failed "installing the agent failed (disk full?)"; rm -rf "$tmp" "$stage"; return
+  fi
+  if [[ -s "$tmp/foyer-cec.sh" ]]; then
+    stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" && cp "$tmp/foyer-cec.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-cec.sh || log "cec script install failed"
   fi
   if [[ -s "$tmp/foyer-media-server.py" ]]; then
     stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" && cp "$tmp/foyer-media-server.py" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-media-server.py || log "media server install failed"

@@ -1,5 +1,5 @@
 import { Redis } from '@upstash/redis';
-import type { BeatRequest, BeatResult, CheckinRequest, CheckinResult, Fields, LiveStore } from './store';
+import type { BeatRequest, BeatResult, CheckinRequest, CheckinResult, Fields, HealthTick, LiveStore } from './store';
 
 /**
  * Upstash Redis over its REST API: no connection pool, one HTTP call per
@@ -89,6 +89,21 @@ redis.call('HSET', KEYS[1], 'lastSeen', ARGV[1], 'info', ARGV[3])
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
 local cmd = redis.call('GETDEL', KEYS[2])
 return {0, (#prev == 0) and 1 or 0, cmd, gets, prev}
+`;
+
+// KEYS[1] hourly hash. ARGV: ttl, tempC ('' = none), throttled ('1'/'0').
+const HEALTH_SCRIPT = `
+redis.call('HINCRBY', KEYS[1], 'beats', 1)
+if ARGV[2] ~= '' then
+  local t = tonumber(ARGV[2])
+  redis.call('HINCRBYFLOAT', KEYS[1], 'tempSum', t)
+  redis.call('HINCRBY', KEYS[1], 'tempN', 1)
+  local mx = redis.call('HGET', KEYS[1], 'tempMax')
+  if not mx or tonumber(mx) < t then redis.call('HSET', KEYS[1], 'tempMax', ARGV[2]) end
+end
+if ARGV[3] == '1' then redis.call('HINCRBY', KEYS[1], 'throttled', 1) end
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+return 1
 `;
 
 export class UpstashStore implements LiveStore {
@@ -182,6 +197,9 @@ export class UpstashStore implements LiveStore {
       gets: (Array.isArray(gets) ? gets : []).map(str),
       prev: pairsToFields(prev),
     };
+  }
+  async healthTick(key: string, tick: HealthTick, ttlSec: number) {
+    await this.redis.eval(HEALTH_SCRIPT, [key], [String(ttlSec), tick.tempC !== null && Number.isFinite(tick.tempC) ? String(tick.tempC) : '', tick.throttled ? '1' : '0']);
   }
   async listAppend(key: string, value: string, max: number, ttlSec: number) {
     const p = this.redis.pipeline();

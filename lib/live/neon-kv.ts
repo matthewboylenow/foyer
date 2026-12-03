@@ -1,8 +1,8 @@
 import { and, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import { liveKv } from '@/lib/db/schema';
 import { db } from '@/lib/db/client';
-import { beatFields, beatLimited } from './store';
-import type { BeatRequest, BeatResult, CheckinRequest, CheckinResult, Fields, LiveStore } from './store';
+import { beatFields, beatLimited, healthFields } from './store';
+import type { BeatRequest, BeatResult, CheckinRequest, CheckinResult, Fields, HealthTick, LiveStore } from './store';
 
 /**
  * Degraded-mode store: the same interface on a Neon table (`live_kv`), used
@@ -50,7 +50,7 @@ export class NeonKvStore implements LiveStore {
   /** Only the per-minute hashes (liveness, vitals) are budgeted; command
    *  state and other rare writes must always land. */
   private budgeted(key: string): boolean {
-    return key.endsWith(':live') || key.endsWith(':agent');
+    return key.endsWith(':live') || key.endsWith(':agent') || key.endsWith(':health');
   }
 
   private allowed(key: string): boolean {
@@ -156,6 +156,13 @@ export class NeonKvStore implements LiveStore {
     await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
     const command = await this.getdel(req.cmdKey);
     return { limited: false, first: !prev, command, gets, prev };
+  }
+  async healthTick(key: string, tick: HealthTick, ttlSec: number) {
+    // Degraded mode: the hourly hash is budgeted like the live hashes (its
+    // key ends in ':health'), so a Redis outage costs a few Neon writes an
+    // hour per device, not one a minute.
+    const prev = await this.hgetall(key);
+    await this.hset(key, healthFields(prev, tick), ttlSec);
   }
   async listAppend(key: string, value: string, max: number, ttlSec: number) {
     const cur = await this.listAll(key);

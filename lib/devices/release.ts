@@ -18,7 +18,7 @@ import path from 'node:path';
 
 /** Every file a verified update installs. A change to any of them needs an
  *  AGENT_VERSION bump in foyer-agent.sh, or devices answer "already on". */
-export const RELEASE_FILES = ['pi/foyer-agent.sh', 'pi/install.sh', 'pi/foyer-media-server.py'] as const;
+export const RELEASE_FILES = ['pi/foyer-agent.sh', 'pi/install.sh', 'pi/foyer-media-server.py', 'pi/foyer-cec.sh'] as const;
 
 export interface ReleaseManifest {
   version: string;

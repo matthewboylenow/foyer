@@ -134,6 +134,13 @@
       "when": 1796340000000,
       "tag": "0018_overrides",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796350000000,
+      "tag": "0019_device_health_days",
+      "breakpoints": true
     }
   ]
 }

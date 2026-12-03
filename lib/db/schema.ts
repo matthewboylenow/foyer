@@ -9,6 +9,8 @@ import {
   jsonb,
   index,
   uniqueIndex,
+  date,
+  real,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
@@ -149,6 +151,28 @@ export const devices = pgTable('devices', {
   enrolledBy: text('enrolled_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => [index('devices_display_idx').on(t.displayId), index('devices_tenant_idx').on(t.tenantId)]);
+
+/**
+ * One row per device per day: the durable summary of the hourly health
+ * detail the live store keeps for 25 hours (beats, temperature, throttling).
+ * Written once a day by the cron; the only telemetry that reaches Neon.
+ */
+export const deviceHealthDays = pgTable('device_health_days', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id),
+  deviceId: uuid('device_id').notNull().references(() => devices.id, { onDelete: 'cascade' }),
+  displayId: uuid('display_id').notNull(),
+  /** Calendar day in UTC (YYYY-MM-DD). */
+  day: date('day').notNull(),
+  beats: integer('beats').default(0).notNull(),
+  uptimePct: real('uptime_pct'),
+  tempMeanC: real('temp_mean_c'),
+  tempMaxC: real('temp_max_c'),
+  throttledMin: integer('throttled_min').default(0).notNull(),
+  offlineMin: integer('offline_min').default(0).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [uniqueIndex('device_health_days_device_day_uq').on(t.deviceId, t.day), index('device_health_days_tenant_day_idx').on(t.tenantId, t.day)]);
+export type DeviceHealthDay = typeof deviceHealthDays.$inferSelect;
 
 export const media = pgTable('media', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -661,6 +685,12 @@ export type AgentInfo = {
   mediaFreeMb?: number;
   /** When the screenshot watchdog last restarted Chromium (ISO). */
   lastStuckRecoveryAt?: string;
+  /** DNS resolution time for Foyer's host (ms). */
+  dnsMs?: number;
+  /** HDMI-CEC (agent 2.3): the last command the timer sent and how it went. */
+  cecLastAction?: 'on' | 'standby';
+  cecLastAt?: string;
+  cecLastOk?: boolean;
   /** Set by the server: the public address the check-in came from. */
   remoteIp?: string;
 };

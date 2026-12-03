@@ -1,9 +1,9 @@
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { getPubRecord, versionDocFor, versionOf, nextBoundaryAfter } from '@/lib/manifest/pointer';
 import { expand, nextOverrideChange, occurrenceEndAt } from '@/lib/overrides/schedule';
 import { getManifestText, rememberVersionDoc } from '@/lib/manifest/build';
-import { devices, displays, slides, media, settings, type SlideWithContent } from '@/lib/db/schema';
+import { devices, displays, slides, media, settings, type SlideWithContent, deviceHealthDays } from '@/lib/db/schema';
 import type { DeviceConfig, DeviceKind } from '@/lib/db/schema';
 import type { AgentInfo, DisplayEvent, DisplayViewport } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
@@ -88,6 +88,8 @@ export interface DeviceStatus {
   lastSeenAt: string | null;
   info: AgentInfo | null;
   commands: DeviceCommand[];
+  /** Yesterday's rollup (device_health_days), if there is one yet. */
+  health: { day: string; uptimePct: number | null; tempMaxC: number | null; throttledMin: number } | null;
 }
 
 interface History {
@@ -139,6 +141,14 @@ export async function GET() {
     getDeviceLiveMany(deviceScopes),
     Promise.all(deviceScopes.map((sc) => listDeviceCommands(sc, nowDate))),
   ]);
+  // Yesterday's health rows, cached ten minutes (one small Neon read).
+  const yesterday = new Date(now - 24 * 3600_000).toISOString().slice(0, 10);
+  const healthRows = deviceRows.length
+    ? await cached<{ deviceId: string; uptimePct: number | null; tempMaxC: number | null; throttledMin: number }[]>(tenant.id, `health:${yesterday}`, 600, async () =>
+        (await db.query.deviceHealthDays.findMany({ where: and(eq(deviceHealthDays.tenantId, tenant.id), eq(deviceHealthDays.day, yesterday)), columns: { deviceId: true, uptimePct: true, tempMaxC: true, throttledMin: true } })),
+      )
+    : [];
+  const healthByDevice = new Map(healthRows.map((h) => [h.deviceId, h]));
   const devicesByDisplay = new Map<string, DeviceStatus[]>();
   deviceRows.forEach((dv, i) => {
     const lv = deviceLives[i];
@@ -155,6 +165,10 @@ export async function GET() {
       lastSeenAt: lv?.lastSeen ? lv.lastSeen.toISOString() : null,
       info: lv?.info ?? null,
       commands: deviceCommands[i].slice(0, 8),
+      health: (() => {
+        const h = healthByDevice.get(dv.id);
+        return h ? { day: yesterday, uptimePct: h.uptimePct, tempMaxC: h.tempMaxC, throttledMin: h.throttledMin } : null;
+      })(),
     };
     const list = devicesByDisplay.get(dv.displayId) ?? [];
     list.push(entry);

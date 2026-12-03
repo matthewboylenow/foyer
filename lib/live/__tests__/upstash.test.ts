@@ -89,3 +89,18 @@ describe('UpstashStore wire shapes', () => {
     await expect(s.get('k')).rejects.toThrow();
   });
 });
+
+describe('healthTick', () => {
+  it('runs one script with ttl, temperature and throttled flag', async () => {
+    const calls: unknown[][] = [];
+    const redis = { eval: async (...a: unknown[]) => { calls.push(a); return 1; } } as never;
+    const { UpstashStore } = await import('../upstash');
+    const store = new UpstashStore(redis);
+    await store.healthTick('t:x:dev:d:h:2026-12-03T10:health', { tempC: 48.2, throttled: true }, 90000);
+    await store.healthTick('k', { tempC: null, throttled: false }, 10);
+    expect(calls[0][1]).toEqual(['t:x:dev:d:h:2026-12-03T10:health']);
+    expect(calls[0][2]).toEqual(['90000', '48.2', '1']);
+    expect(calls[1][2]).toEqual(['10', '', '0']);
+    expect(String(calls[0][0])).toContain('HINCRBYFLOAT');
+  });
+});

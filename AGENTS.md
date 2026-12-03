@@ -105,6 +105,15 @@ add a field the dashboard shows every poll, it belongs in the live store.
 Every live key is tenant-scoped (`t:<tenantId>:…`); use the `Scope`
 helpers in `lib/live/state.ts`, never raw keys.
 
+## Device telemetry
+
+Per-minute device health goes into hourly hashes in the live store
+(`healthTick`, 25 h TTL); the daily rollup writes one `device_health_days`
+row per device. Do not write per-check-in telemetry to Neon. Device
+settings the admin changes (maintenance, CEC) live in `devices.config`,
+reach the Pi in the check-in reply, and are kept on the Pi in
+`/etc/foyer/local.env`.
+
 ## Multi-tenancy
 
 Foyer is built to run more than one parish from one deployment. Every

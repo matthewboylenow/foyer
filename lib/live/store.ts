@@ -88,6 +88,36 @@ export interface LiveStore {
   /** Append to a list, keeping at most `max` newest entries; sets the TTL. Atomic on Redis. */
   listAppend(key: string, value: string, max: number, ttlSec: number): Promise<void>;
   listAll(key: string): Promise<string[]>;
+  /** One device check-in's worth of health into an hourly hash: beats+1,
+   *  temperature sum/count/max, throttled+1 when flagged. Sets the TTL. */
+  healthTick(key: string, tick: HealthTick, ttlSec: number): Promise<void>;
+}
+
+export interface HealthTick {
+  tempC: number | null;
+  throttled: boolean;
+}
+
+/** The hourly hash a health tick maintains (all numbers as strings). */
+export interface HealthHour {
+  beats: string;
+  tempSum?: string;
+  tempN?: string;
+  tempMax?: string;
+  throttled?: string;
+}
+
+/** The field updates a tick applies to a hash, shared by the non-Lua stores. */
+export function healthFields(prev: Fields | null, tick: HealthTick): Fields {
+  const n = (k: string) => Number(prev?.[k] ?? 0);
+  const out: Fields = { beats: String(n('beats') + 1) };
+  if (tick.tempC !== null && Number.isFinite(tick.tempC)) {
+    out.tempSum = String(Math.round((n('tempSum') + tick.tempC) * 10) / 10);
+    out.tempN = String(n('tempN') + 1);
+    out.tempMax = String(prev?.tempMax !== undefined ? Math.max(Number(prev.tempMax), tick.tempC) : tick.tempC);
+  }
+  if (tick.throttled) out.throttled = String(n('throttled') + 1);
+  return out;
 }
 
 /** The field updates a beat applies, shared by the non-Lua stores. */
@@ -189,5 +219,9 @@ export class MemoryStore implements LiveStore {
   }
   async listAll(key: string) {
     return [...(this.alive(this.lists, key)?.v ?? [])];
+  }
+  async healthTick(key: string, tick: HealthTick, ttlSec: number) {
+    const prev = await this.hgetall(key);
+    await this.hset(key, healthFields(prev, tick), ttlSec);
   }
 }
