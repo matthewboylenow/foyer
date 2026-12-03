@@ -1,348 +1,514 @@
 # Foyer as a Raspberry Pi signage platform: audit and plan
 
-Written 2026-12-03 against commit 05b1d26. Nothing in this document has been
-built yet; it is the case for the work, with the evidence, so the
-architectural changes can be agreed before code moves.
+Revision 2, 2026-12-03. Revision 1 was approved in principle on
+2026-12-03 with the adjustments now folded in below. Meaney Hall (Pi 4,
+Raspberry Pi OS 64-bit, Chromium on labwc/Wayland, rotation 270°, gigabit
+Ethernet) is the pilot: every change ships there first and to the other
+displays only after it has run there.
 
-Scope of the audit: every database touch on the player, agent, cron and
-admin paths; the Pi agent and installer; the Vercel bill for one
-representative day; the production database's contents and activity.
+Target fleet: four Raspberry Pi players, Church Left, Church Right, Burke
+Hall and Meaney Hall. The OptiSigns box and Fire TV stick in the Lobby are
+being retired; until they are, they keep working unchanged. Church Left
+normally shows the parish's separate Prayer Wall web app and must return
+to it on its own after any scheduled event.
 
-## 1. Where we are
+Non-goals: moving off Vercel or Neon, a new admin UI, a player rewrite,
+new paid infrastructure beyond Upstash Redis (expected to fit its free
+tier). Display ids, kiosk URLs, content and the admin stay as they are.
+
+## 1. Where we are (audit, 2026-12-03, commit 05b1d26)
 
 ### Components
 
-| Piece | What it is today |
+| Piece | Today |
 |---|---|
-| Admin | Next.js 15 app on Vercel (Pro). Auth.js sessions, Drizzle ORM. |
-| Database | Neon Postgres, 13 MB, one tenant, 2 displays, 76 slides (18 active), 20 playlist snapshots. Reached over Neon's HTTP driver, one round trip per query, no connection reuse. |
-| Player | `/display/<id>`: a React page the TV's browser loads. Heartbeats once a minute, caches the playlist in localStorage, reloads itself on a watchdog or at 3 AM. |
-| Devices | Lobby: an OptiSigns Android box and a Fire TV stick, both on the same display id, both reloading the page every 6 to 7 minutes on their own schedule. Meaney Hall: a Raspberry Pi with the agent, installed today. |
-| Pi agent | A bash script on a systemd timer, every 60 s: posts vitals, receives at most one command (reboot, reload, screenshot, update), executes it. No authentication beyond the display UUID. |
+| Admin | Next.js 15 on Vercel Pro, Auth.js sessions, Drizzle ORM. |
+| Database | Neon Postgres, Launch plan, 13 MB: one tenant, 2 displays, 76 slides (18 active), 20 playlist snapshots. Neon HTTP driver: one round trip per query, no connection reuse. |
+| Player | `/display/<id>`, a React page in the TV's browser. Heartbeats once a minute, caches the playlist in localStorage, reloads on a watchdog and at 3 AM. |
+| Devices | Lobby: OptiSigns box + Fire TV stick on one display id, each reloading the page every 6 to 7 minutes. Meaney Hall: Pi 4 with the agent (v1.0.0). |
+| Pi agent | Bash on a systemd timer, every 60 s: posts vitals, receives at most one command (reboot, reload, screenshot, update), runs it. Authenticated by nothing but the display UUID. |
 | Media | Fixed media in `public/media` on the Vercel CDN; uploads in Vercel Blob. |
-| Alerts | A Vercel cron every 5 minutes opens outage records and emails after a threshold. |
+| Alerts | Vercel cron every 5 minutes; emails after the configured threshold. |
+| Release | CI gate (`main` → `release`) exists; Vercel still deploys from `main`. |
 
-### Every routine database touch, with daily counts
-
-Counts assume today's fleet: 3 players (2 on Lobby, 1 Pi) and 1 agent.
-"Quiet hours" (23:00 to 06:00) only slow the browser heartbeat and the cron.
+### Every routine database touch, per day, today's fleet
 
 | Path | Cadence | Neon queries per call | Per day |
 |---|---|---|---|
-| `POST /api/display/:id/heartbeat` | 1/min by day, 1/10 min at night, per player | 2 to 3 (find display, update, version hash unless cached 20 s) | ~3,200 calls, ~8,000 queries |
-| `POST /api/display/:id/agent` | 1/min always, per Pi | 2 (find, update) | 1,440 calls, 2,880 queries |
-| `GET /api/display/:id` full | every fresh page load | 5 (version, display, snapshot, settings, media) + 1 insert | ~440 calls, ~2,600 queries |
-| `GET /api/display/:id` safety poll | every 15 min per player | 1 (304) | ~290 |
-| `/display/:id` page SSR | every fresh page load | 1 (settings for the theme) | ~440 |
-| `GET /api/cron/display-check` | every 5 min, skipped at night | 8 to 10 (displays, two prunes, error stats x2 per display, outage checks) | ~200 calls, ~1,800 queries |
-| `GET /api/displays/status` (admin) | every 15 s while the Displays page is open | ~15 (displays, slides, settings, media, then 7 per display) | ~3,600 per hour open |
-| `GET /api/publish/status` (admin) | every 20 s while Slides is open | 2 (latest snapshot with full JSON, all slides) | ~360 per hour open |
+| `POST /api/display/:id/heartbeat` | 1/min by day, 1/10 min at night, per player (3) | 2 to 3 | ~3,200 calls, ~8,000 queries |
+| `POST /api/display/:id/agent` | 1/min, always, per Pi (1) | 2 | 1,440 calls, 2,880 queries |
+| `GET /api/display/:id` (full) | every fresh page load | 5 + 1 insert | ~440 calls, ~2,600 queries |
+| `GET /api/display/:id` (safety poll, 304) | every 15 min per player | 1 | ~290 |
+| `/display/:id` page render | every fresh page load | 1 (theme settings) | ~440 |
+| `GET /api/cron/display-check` | every 5 min, skipped overnight | 8 to 10 | ~200 calls, ~1,800 queries |
+| `GET /api/displays/status` (admin) | every 15 s while open | ~15 | ~3,600 per hour open |
+| `GET /api/publish/status` (admin) | every 20 s while open | 2 (incl. the 183 KB snapshot) | ~360 per hour open |
 
-Baseline with no admin open: roughly 16,000 to 18,000 Neon queries a day,
-one every 5 seconds, around the clock. The Pi agent alone guarantees a
-query every 60 seconds at 3 AM.
+About 16,000 to 18,000 Neon queries a day with nobody in the admin: one
+every five seconds, around the clock. The Pi agent alone guarantees a
+query every 60 seconds at 3 AM, which is why the quiet-hours work in
+November no longer lets Neon sleep.
 
-### What that means for Neon
+### Cost, measured
 
-Neon bills compute by the hour the endpoint is awake and suspends it after
-an idle period (5 minutes by default). With a query every minute from the
-agent, and every minute from each browser player by day, the endpoint can
-never suspend. The quiet-hours work in November cut the overnight query
-count but, now that a Pi is installed, the agent's check-in undoes it: the
-database is awake 24 hours a day for a 13 MB dataset that changes a few
-times a week.
+**Neon (Launch, $19/month, 300 CU-hours included).** November: ~187
+CU-hours. At the 0.25 CU minimum that is ~748 *elapsed* hours, i.e. the
+endpoint was awake essentially all month (720 h). So today Neon costs the
+base fee only, with no overage, but it is burning two thirds of the
+allowance to idle. Adding two more Pis and the admin in December would not
+breach 300 CU-hours; what Phase 1 buys on Neon is headroom and the end of
+"a query a minute forever", not a smaller invoice. Target after Phase 1:
+under 30 CU-hours a month (the endpoint awake only for admin sessions and
+a few writes a day).
 
-I cannot see the Neon invoice from here (Neon is not on the Vercel bill;
-the store lookup returns "integration resource not found", so it is billed
-by Neon directly). Please confirm the plan and last month's compute hours.
-The mechanism above holds whatever the number is: compute hours ≈ 24 × 30
-today, and should be well under 24 × 30 / 10 after Phase 1.
+**Vercel, one representative day (2026-11-30): $1.27.** Pro seat $0.67.
+Function Duration $0.44 (≈ $13/month) is the only variable line that
+matters: ~2.4 GB-hours a day of functions waiting on Neon round trips (50
+to 150 ms each, two to five per request, ~6,000 requests a day). Blob
+transfer, November's problem, is now $0.014 a day. Everything else is
+pennies. Expected after Phase 1: Function Duration under $0.10 a day.
 
-### What Vercel actually bills (one representative day, 2026-11-30)
+**Upstash Redis (new).** Estimate for four Pis, 24/7: player heartbeat
+and agent check-in each once a minute, each one `EVAL` (the whole
+read-modify-write in one scripted command): 2 × 1,440 × 4 = 11,520
+commands a day. Cron every 5 minutes reading four hashes: ~1,500. Admin
+open two hours a day: ~2,000. Total ≈ 15,000 a day ≈ 450,000 a month,
+inside the Marketplace free tier (500,000 commands a month). If it goes
+over, pay-as-you-go is about $0.20 per 100,000 commands, so a worst case
+of 1.2 M commands is ≈ $2.50 a month. Start on the free tier with a budget
+alert.
 
-| Line | USD per day | Note |
-|---|---|---|
-| Pro seat | 0.667 | fixed |
-| Function Duration | 0.441 | the only variable line that matters |
-| Fast Origin Transfer | 0.034 | |
-| Fluid Active CPU | 0.029 | |
-| Deployment + Function Storage | 0.044 | |
-| Blob Data Transfer | 0.014 | was the big one in November; now solved |
-| Function Invocations | 0.013 | |
-| Image Optimization | 0.011 | |
-| Total | 1.27 | ≈ $38 per month, of which $20 is the seat |
+### Reliability gaps found
 
-Function duration is ~2.4 GB-hours a day. Almost all of it is functions
-sitting on Neon HTTP round trips (50 to 150 ms each, two to five per
-request, about 6,000 requests a day). Taking Neon out of the hot path cuts
-this line by most of itself; the cheap requests that remain finish in a
-few milliseconds.
+1. A Pi cannot start offline: the kiosk launcher waits for
+   `GET /api/display/:id` before opening Chromium.
+2. No offline navigation fallback: Chromium's own "no internet" page can
+   reach the congregation. `PlayerBoundary` only catches React errors.
+3. Failed media is not skipped; a broken video leaves a black background.
+4. The watchdog checks slide advance, not pixels.
+5. Commands are not idempotent, acknowledged, stateful or expiring. A
+   command handed out and lost mid-execution vanishes; one queued Friday
+   runs Monday.
+6. Agent authentication is the display UUID. Anyone with the kiosk URL
+   can post vitals, pull commands and upload screenshots.
+7. Two devices share one display row and overwrite each other.
+8. No rate limiting on any public route.
+9. Dashboard polling costs 15 queries every 15 s plus the full snapshot
+   JSON every 20 s.
+10. Deploys still come from `main`; the CI gate protects nothing yet.
+11. Device settings (rotation, hostname) are preserved by the current
+    updater only by accident (the installer rewrites `foyer.env` from its
+    arguments; an `update` command re-runs it with the old arguments).
+12. Wi-Fi at Meaney Hall measured 63% packet loss; Ethernet is required
+    where available and the dashboard must make the link type visible.
 
-### Reliability gaps found in the audit
+## 2. Target architecture
 
-1. **A Pi cannot start offline.** The kiosk launcher waits until
-   `GET /api/display/:id` answers before starting Chromium
-   (`wait_for_foyer` in install.sh). After a power cut with the internet
-   down, the screen stays black until Foyer is reachable, even though the
-   playlist and media are on the device.
-2. **No offline navigation fallback.** If Chromium is already running and
-   the network drops during a reload, it shows its own "no internet" page.
-   `PlayerBoundary` only covers React errors.
-3. **Failed media is not skipped.** A broken video or image URL leaves a
-   black background behind the text; nothing bans it.
-4. **The watchdog checks slide advance, not pixels.** A frozen compositor
-   or a video that stopped decoding would pass.
-5. **Commands are not idempotent, acknowledged or expiring.** The server
-   clears the command when handed out; if the agent dies between receiving
-   and executing, the command is lost silently. A command queued on Friday
-   runs on Monday if the Pi was off. No ack, so the admin cannot see
-   "reboot received at 10:02".
-6. **Agent authentication is the display UUID.** Anyone with the kiosk URL
-   can post vitals, pull commands, and upload screenshots for that screen.
-   Acceptable for a lobby TV today; not for "production-grade".
-7. **Two devices share one display row.** Lobby's two players overwrite
-   each other's heartbeat, viewport and current slide. The dashboard shows
-   whichever beat last.
-8. **No rate limiting** on any public route. A misbehaving device (or
-   anyone) can insert error rows or page-load rows without bound; pruning
-   only runs on the cron.
-9. **Dashboard polling is expensive**: 15 queries every 15 s, including
-   the full 183 KB snapshot JSON every 20 s for the publish bar.
-10. **Deploys still go straight from `main`**: the Vercel production
-    branch has not been switched to `release`, so the CI gate protects
-    nothing yet. This is a one-click setting (Vercel → Settings → Git).
+**Neon** holds what must survive and be audited: tenants, users, displays,
+devices, slides, collections, snapshots, overrides, schedules, media
+metadata (now with sha256 and size), outage history, command audit, audit
+log, daily health summaries.
 
-## 2. Proposed architecture
+**Upstash Redis** holds what changes every minute: liveness, telemetry,
+hourly rollups, command queues and states, enrollment codes, rate-limit
+counters, the version pointer and the built manifests.
 
-Principle: Neon stores what must survive and be audited (content,
-schedules, displays, users, snapshots, outage history, audit log). An
-ephemeral store holds everything that changes every minute (liveness,
-telemetry, command queues, version pointers). The CDN serves what every
-device asks for most (the playlist manifest and media). Routine player and
-agent traffic never opens a Neon connection.
+**The CDN** serves what every device asks for most: immutable versioned
+manifests and media.
 
-### Ephemeral store: Upstash Redis
+**The Pi** holds a verified local copy of its manifest and media so it
+plays through outages and from a cold boot.
 
-Serverless, HTTP-reachable from Vercel functions, pay per command, no
-connection pool. Expected load at today's fleet: about 15,000 commands a
-day (450k a month), which is around $1 a month on pay-as-you-go. Available
-through the Vercel Marketplace, so it lands as environment variables like
-Neon did.
+Routine player and agent traffic never opens a Neon connection. Neon is
+touched by: admin actions, publishes, a few state-change writes a day from
+the cron, and one daily rollup per device.
 
-Keys (all namespaced by tenant):
+### 2.1 Live store (`lib/live`)
+
+A small interface (`get/set/hset/hgetall/lpush/lrange/eval/expire`) with
+three implementations: `UpstashStore` (production), `MemoryStore` (tests,
+local dev), and `NeonFallbackStore` (degraded mode). The fallback is
+wrapped in a **circuit breaker**: after 3 consecutive Redis failures the
+breaker opens for 30 s (then 60, 120, up to 10 min, exponential), during
+which routes use Neon with a **per-route write budget** (heartbeat and
+agent writes coalesced to one per display per 5 minutes, telemetry
+dropped, commands still delivered). Half-open probes reclose it. Breaker
+state lives in the function instance; the dashboard shows "live store:
+degraded" when any request reports it.
+
+Keys (all prefixed by tenant):
 
 | Key | Type | TTL | Holds |
 |---|---|---|---|
-| `d:<displayId>:live` | hash | 24 h | lastBeat, slideId, slideSince, viewport, player version, cached manifest version, last sync |
-| `d:<displayId>:agent` | hash | 24 h | agent vitals (every field the dashboard shows), lastSeen |
-| `d:<displayId>:cmd` | list | per item 1 h | commands `{id, type, issuedAt, expiresAt, by, args}` |
-| `d:<displayId>:ack:<cmdId>` | string | 24 h | `{receivedAt, finishedAt, result}` |
-| `t:<tenantId>:version` | string | none | current manifest version pointer |
-| `t:<tenantId>:boundaries` | zset | none | timestamps at which dated slides enter or leave, from the latest snapshot |
-| `rl:<route>:<displayId>` | counter | 1 min | rate limiting |
+| `dev:<deviceId>:live` | hash | 24 h | lastBeat, slideId, slideSince, viewport, activeVersion, cachedVersion, lastSyncAt, playerVersion |
+| `dev:<deviceId>:agent` | hash | 24 h | vitals: link type, SSID, signal, ip, tailscaleIp, cpuTemp, disk, mem, uptime, throttled, agentVersion, rotation, resolution, chromium, mediaStore (files, bytes, verified, downloading, free) |
+| `dev:<deviceId>:hourly` | list (24 entries) | 25 h | hourly summary of vitals and beat counts |
+| `dev:<deviceId>:cmd` | list | items carry `expiresAt` | command ids in order |
+| `cmd:<cmdId>` | hash | 24 h after terminal state | type, args, by, issuedAt, expiresAt, state, deliveredAt, receivedAt, finishedAt, result, attempt |
+| `t:<tenantId>:pointer` | string | none | `{version, publishedAt, by}` |
+| `t:<tenantId>:pointer:history` | list (10) | none | previous pointers for rollback |
+| `t:<tenantId>:boundaries` | zset | none | schedule boundary timestamps from the latest publish |
+| `manifest:<version>` | string (JSON) | 30 d | the built manifest |
+| `enroll:<code>` | hash | 15 min | one-time enrollment: displayId, deviceName, createdBy |
+| `rl:<route>:<id>` | counter | 60 s | rate limits |
 
-If Redis is unreachable, routes fall back to today's Neon code paths
-behind a flag, so a Redis outage degrades to "what we have now", never to
-a dead screen.
+### 2.2 Identities and credentials
 
-### Playlist manifest on the CDN
+**Devices are first-class.** New `devices` table: id, displayId, name,
+kind (`pi` | `browser`), hostname, keyVersion, config (rotation, cec,
+maintenance, localMedia), createdAt, enrolledBy. Lobby's two boxes become
+two device rows on one display (a migration creates one device per
+existing display from its last heartbeat; a browser player without a
+device id gets a `browser` device created on first contact, keyed by a
+UUID it stores in localStorage).
 
-Today the player asks the function for the playlist and the function asks
-Neon five times. Proposed:
+**Two credentials, derived, never stored in the database:**
 
-1. **Version pointer** in Redis: `snapshotId + '@' + currentBoundary`,
-   where `currentBoundary` is the most recent timestamp in the boundaries
-   zset that is in the past. Publishing writes the pointer and rebuilds
-   the zset from the snapshot's dated slides. A dated slide entering or
-   leaving its window changes the pointer with no database involvement.
-2. **Manifest URL is immutable**:
-   `/api/manifest/<displayId>/<version>.json`, served with
-   `Cache-Control: public, max-age=31536000, immutable`. On a CDN miss the
-   function builds it from the Neon snapshot (the only Neon read on the
-   player path, once per version per region). Every later request is a
-   CDN hit, including every one of the 440 daily page reloads.
-3. **The heartbeat answers with the pointer** (one Redis read). The player
-   fetches the manifest only when the pointer moves. No ETag dance, no
-   304 queries, no 15-minute safety poll against the database.
-4. **Manifest includes upcoming content**: slides whose window opens in
-   the next 7 days, flagged `scheduled`, so the device can cache their
-   media before they go live.
+- **Player key** (low privilege: heartbeat, manifest, error report):
+  `base64url(kv || HMAC-SHA256(PLAYER_KEY_SECRET, "player:" + deviceId + ":" + kv))`.
+  It travels in the kiosk URL as a path segment the page strips on load
+  (`/display/<displayId>/<playerKey>` → history.replaceState to
+  `/display/<displayId>`) and is sent as `X-Foyer-Player` on fetches. It
+  can only make a device look alive or report an error for itself. On the
+  Pi the launcher reads it from `/etc/foyer/player.key`; OptiSigns and Fire
+  TV get it in their URL, which is the most those devices can hold.
+- **Agent token** (privileged: vitals, commands, acks, screenshots,
+  updates): `HMAC-SHA256(AGENT_KEY_SECRET, "agent:" + deviceId + ":" + kv)`,
+  stored in `/etc/foyer/agent.token` (root, 0600), sent as
+  `Authorization: Bearer`, never in a URL. Verification is a constant-time
+  compare against the current and previous keyVersion, so no lookup is
+  needed on the hot path.
+- **Rotation**: bump `keyVersion` on the device row (admin button), push
+  a `rotate` command that delivers the new token over the authenticated
+  channel, accept both versions for 7 days.
 
-Invalidation is by version, not by purging, so there is no race between a
-publish and a stale edge. The existing `/api/display/:id` route stays for
-one release so old cached pages keep working, then becomes a redirect to
-the manifest.
+**Enrollment** replaces pasting a display id into a shell command. The
+admin's "Set up a Raspberry Pi" dialog mints a one-time code (Redis, 15
+min TTL, single use). The installer runs as
+`curl -fsSL https://foyer.sainthelen.org/pi/install.sh | sudo bash -s -- --enroll ABCD-1234`;
+it exchanges the code at `POST /api/enroll` for the device id, player key,
+agent token and the release signing public key, writes them under
+`/etc/foyer` with 0600, and the code is dead. The code in shell history is
+harmless after use. Nothing secret appears in the URL, logs, or source.
 
-### Heartbeat, telemetry, commands
+**Tailscale** is an installer flag `--tailscale`. The auth key is read
+from a file or `read -s` on the terminal, never from argv or a URL, and
+is not retained. The installer runs
+`tailscale up --auth-key=… --advertise-tags=tag:foyer-signage --ssh --accept-dns=false`
+and the key you mint in the Tailscale admin should be single-use,
+pre-authorized and tagged `tag:foyer-signage`, with an ACL that lets your
+admin devices SSH to that tag and lets the tag reach nothing else. The
+agent reports the Tailscale IP; Foyer never sees the key.
 
-- `POST /api/display/:id/heartbeat` → one Redis `HSET` with TTL, one
-  `GET` of the version pointer, one `LRANGE` for pending commands. Zero
-  Neon. Rate limited to 4 per minute per display.
-- `POST /api/display/:id/agent` → same shape for vitals; replies with the
-  oldest unexpired command. Commands are executed at most once: the agent
-  keeps the last 50 executed ids on disk and skips repeats; the server
-  skips anything past `expiresAt` (default 10 minutes for reboot/reload,
-  1 hour for update). `POST .../ack` records receipt and result; the
-  dashboard shows "reboot acknowledged 10:02:14".
-- **Authentication**: each display gets a token derived as
-  `HMAC(serverSecret, displayId, keyVersion)`; verification needs no
-  database. The installer writes it into `/etc/foyer/foyer.env`; the
-  browser player gets it from the display URL's query string on the Pi and
-  stays unauthenticated on OptiSigns/Fire TV (those devices cannot hold a
-  secret, and they are read-only consumers anyway). Rotation = bump
-  keyVersion, push an `update` command, accept both versions for a week.
-- **Durable trail**: the cron (every 5 min, reading Redis only) writes to
-  Neon only on a state change: an outage opens or closes, an alert is
-  sent, a command is acked. Vitals are rolled up to Neon once an hour per
-  display (one row) so there is a history graph without a write per
-  minute. In a quiet day Neon sees a few dozen writes and can suspend
-  between them.
-- **Errors**: `POST /api/errors` goes through a Redis rate limit (20 per
-  display per hour) and keeps writing to Neon, because an error is exactly
-  the kind of thing that should survive.
+### 2.3 Commands: a state machine, not a flag
 
-### Admin dashboard
+A command is a Redis hash with an explicit state:
+`queued → delivered → received → running → done | failed | expired | superseded`.
 
-- Live state (online, current slide, vitals, acks) from Redis; history
-  (outages, events, graphs) from Neon cached in Redis for 60 s.
-- Status poll at 30 s and only while the tab is visible.
-- Publish bar compares `sourceHash` (one small query) instead of loading
-  the snapshot JSON every 20 s.
-- One row per physical device: `devices` table keyed by a device id the
-  player generates once and stores (localStorage on OptiSigns/Fire TV,
-  `/etc/foyer` on the Pi), linked to a display. Lobby's two boxes stop
-  overwriting each other.
+- The server marks `delivered` when it hands the command to the agent
+  (reply includes id, type, args, expiresAt). Anything past `expiresAt`
+  (10 min for reload/reboot/screenshot, 60 min for update, 5 min for
+  rotate) is marked `expired` and never delivered. A newer command of the
+  same type marks the older `superseded`.
+- The agent **journals before acting**: it appends
+  `{id, state: received}` to `/var/lib/foyer/commands.journal`, posts
+  `POST …/ack {id, state: received}`, runs the command, then posts `done`
+  or `failed {error}`. The journal is the dedupe set (last 200 ids); a
+  redelivered id is acked `done` from the journal without re-running.
+- **Failure between recording and executing** is the reboot case: the
+  agent cannot ack after `systemctl reboot`. On the next boot the agent
+  reads the journal, finds `running` entries, and posts `done` for
+  reboot/update if uptime is younger than the entry, else `failed
+  {reason: "no ack after restart"}`. The dashboard shows each command's
+  timeline (queued 10:01:50 → delivered 10:02:14 → received → done 10:04:02).
+- Admin → device commands keep the existing audit log entry; the Redis
+  hash is the live state; a daily rollup writes the day's command outcomes
+  to `display_events` so history survives.
 
-## 3. Player and device plan (Phases 2 and 3)
+### 2.4 Versioned, immutable manifests
 
-**Offline from cold boot.** A service worker on `/display/*` precaches the
-app shell, the current manifest, and every media URL in it (including
-`scheduled` ones), under the manifest version. Navigation falls back to
-the cached shell; the player boots from the cached manifest and swaps to a
-newer one only after all of its media has been cached (atomic update,
-last-known-good kept until the swap). The kiosk launcher stops waiting for
-the server: it starts Chromium immediately and the page itself waits for
-the network. Chromium's profile and cache directories are preserved across
-reboots (they are, today, under `~/.config/foyer-chromium`).
+The manifest is a pure function of a **version document**: `{snapshotId,
+displayId, orientation, displayActive, settingsUpdatedAt, overridesHash,
+defaultContent, boundary}` where `boundary` is the most recent schedule
+boundary in the past (from the publish-time zset of every dated slide and
+override start/end). `version = sha256(canonical JSON)`. Every input that
+changes the content is in the hash; nothing else is. Upcoming dated
+slides are included in full with their windows (the device decides what to
+prefetch), so the manifest does not depend on "today".
 
-**Skip failed media.** `onerror` on a background video or image bans that
-URL for the session and the slide renders on its colour layer; the error
-is reported once with the URL so the admin can fix the upload.
+`GET /api/manifest/<displayId>/<version>.json` → `Cache-Control: public,
+max-age=31536000, immutable`. On a CDN miss: Redis `manifest:<version>`;
+on a Redis miss: rebuild from Neon (the only Neon read on the player path,
+once per version). Because the URL names the hash of its inputs and the
+builder is deterministic, the same URL always returns the same bytes.
 
-**Never show a browser error page.** Service-worker navigation fallback
-covers network failures; `error.tsx` and `global-error.tsx` on the display
-route cover server render failures (they render the parish name on navy,
-same as `PlayerBoundary`); the smoke test gains an offline scenario
-(network dropped mid-run, page reloaded, slides still play).
+**Atomic publication**, in this order: (1) Neon transaction writes the
+snapshot; (2) version document and manifest built and `SET manifest:<v>`
+in Redis; (3) `SET pointer` last, pushing the old pointer onto
+`pointer:history`. A crash before (3) leaves the old pointer valid and the
+new manifest harmlessly cached. **Recovery**: the cron verifies that
+`manifest:<pointer.version>` exists and that the pointer matches the
+latest Neon snapshot; if not, it rebuilds and rewrites both. **Rollback**:
+an admin button sets the pointer to a history entry (the manifest is
+still cached) and records the rollback in the audit log.
 
-**Frozen-content watchdog.** In-page: a render counter must move between
-slides and the active video's `currentTime` must advance; failure after
-two checks triggers a reload with a report. On the Pi: the agent takes a
-low-resolution screenshot every 5 minutes, compares a perceptual hash with
-the previous one, and restarts Chromium if the screen is identical for 15
-minutes while the manifest has more than one slide. Reported to the
-dashboard as "stuck frame recovered".
+The player heartbeat answers with the current pointer; the player fetches
+a manifest only when it moves. `GET /api/display/:id` stays for one
+release as a redirect to the current manifest.
 
-**Dashboard fields** (agent v2 collects, player reports its own): network
-interface, SSID and signal (`iw dev … link`), CPU temperature, storage,
-uptime, throttling, agent version, rotation (from `foyer.env`), resolution
-(from `wlr-randr`), Tailscale IP, current media, cached manifest version,
-last successful sync. Remote screenshot, reload, reboot exist; **software
-update** becomes: command carries the target version, the agent downloads
-`/pi/release.json` (version, sha256 per file), verifies the hashes, installs
-atomically, acks with the version now running. Device-specific config
-stays in `/etc/foyer/foyer.env` and a new `/etc/foyer/local.env` that the
-updater never touches. **Tailscale** is an installer flag
-(`--tailscale <auth-key>`), installing the official package and joining
-with `--ssh` so the Pis are reachable without port forwarding.
+### 2.5 Nothing routine wakes Neon
 
-**Offline notifications** keep the threshold that exists
-(`alertOfflineAfterMin`) and add a debounce: a screen must be back for 5
-minutes before the recovery email, and a flapping screen gets one summary
-email an hour rather than a pair per flap.
+- `/display/:id` page: static shell (no settings query). Theme comes from
+  the manifest; the page is cacheable and precached by the service worker.
+- Heartbeat, agent check-in, ack, manifest hit: Redis or CDN only.
+- Cron: reads Redis; writes Neon only on a state change (outage opened or
+  closed, alert sent, rollup due, pointer repair).
+- Daily rollup: one `device_health_days` row per device per day (uptime
+  %, beats, mean/max temperature, throttled minutes, offline minutes,
+  commands). Hourly detail stays in Redis for 25 hours.
+- Error reports: rate limited (20 per device per hour) and written to Neon
+  because they must survive.
 
-## 4. Scheduling and usability (Phase 4)
+### 2.6 Admin dashboard
 
-- **Display groups**: `display_groups` and membership; slides and
-  overrides target displays or groups. "Both lobbies" becomes one click.
-- **Scheduled overrides with priority**: an `overrides` table (name,
-  slide set or collection, targets, start, end, priority, created by). The
-  manifest builder applies the highest-priority active override; when it
-  expires, the boundary mechanism bumps the version and the default
-  playlist is back with no human action. Today's `priority` flag on a
-  slide becomes an override of priority 50 so existing takeovers keep
-  working.
-- **Emergency announcement**: a one-form path (headline, body, duration,
-  which screens) that creates a priority-100 override and publishes in the
-  same action. **Temporary manual override**: the same with a duration
-  picker and a visible countdown on the Displays page.
-- **Previews**: FitCanvas already makes the preview faithful; add a
-  side-by-side portrait/landscape view in the editor and a "preview on
-  this display" link that uses the device's reported viewport.
-- Duplication exists; automatic expiry exists for dated slides and via
-  `retire_past_slides`; **bulk display assignment** is the missing one
-  (multi-select in the grid → assign to displays or groups).
+Live state from Redis; history from Neon cached 60 s in Redis; status
+poll every 30 s and only while the tab is visible; publish bar compares
+`sourceHash` (one small query). Each device card shows: online, link type
+and signal, IP and Tailscale IP, temperature, storage, uptime, throttling,
+agent and player versions, rotation, resolution, current slide and media,
+active and cached manifest versions, last sync, command timeline,
+maintenance mode, and a **readiness** line for the next scheduled event
+(see 3.4).
 
-## 5. Migration and risks
+## 3. Player and device
+
+### 3.1 Media on the Pi: agent-managed store, plus the service worker
+
+Evaluated both. A service worker alone cannot be trusted with large
+videos: Chromium evicts the Cache API under storage pressure, a profile
+reset loses it, and there is no way to see from the dashboard what is
+cached. So, on the Pi, **the agent owns media**:
+
+- The manifest lists every media file with `url, sha256, bytes`. The agent
+  downloads what the manifest (current and upcoming) references into
+  `/var/lib/foyer/media/<sha256>`, verifies the hash before marking it
+  ready, reports progress (`downloading: {file, pct}`), keeps at least
+  1 GB or 10 % free (whichever is larger) and refuses downloads that would
+  breach it, and removes files no manifest has referenced for 7 days.
+- A tiny local file server (`foyer-media.service`, Python's http.server on
+  127.0.0.1:8787, read-only, hash-named files) serves them to the page.
+  `http://127.0.0.1` is a secure context, so the HTTPS page may load it.
+  The player asks `/ready?sha=` and uses the local URL when ready, the CDN
+  URL otherwise.
+- The **service worker** handles the rest: the app shell for
+  `/display/*`, the manifest, fonts, small images; navigation fallback to
+  the cached shell so a network failure never shows a browser page.
+- **Last-known-good**: the player keeps the previous manifest and swaps to
+  a new one only once every media it references is ready (locally on a
+  Pi, in the Cache API elsewhere). A manifest whose media never becomes
+  ready is reported and the old one keeps playing.
+- Cold boot: the kiosk launcher opens Chromium immediately; the shell
+  comes from the service worker, the manifest from local storage, media
+  from the local store. No network needed to start playing.
+
+On OptiSigns/Fire TV (until retired) the service worker and Cache API are
+the only option; they keep today's behaviour with the shell precache
+added.
+
+### 3.2 Never a browser error page
+
+Service-worker navigation fallback; `error.tsx` and `global-error.tsx`
+on the display route rendering the parish name on navy; `PlayerBoundary`
+unregisters the service worker and clears caches after three crashes in
+ten minutes so a bad cached build cannot loop; the smoke test gains
+offline, media-failure and bad-manifest scenarios. Cursor is hidden by
+CSS on the display route only (`cursor: none` on the display layout, as
+today, plus `* { cursor: none !important }` scoped to it so iframes and
+video controls cannot bring it back).
+
+### 3.3 Watchdogs that understand the content
+
+- In-page: a render tick must advance between slides; the active video's
+  `currentTime` must move; two consecutive failures → reload with a
+  report. For single-slide or external-URL content the slide-advance check
+  is off and only the video and tick checks apply.
+- Agent: a 160-px screenshot every 5 minutes, perceptual hash compared to
+  the last; "frozen" only when the manifest declares the content dynamic
+  (more than one slide, or a video) and the hash is unchanged for 15
+  minutes; then restart Chromium and report "stuck frame recovered". For
+  static content (one still slide, a mostly static external page) the
+  screenshot check is skipped. Reboot is never automatic.
+
+### 3.4 Scheduled events are verifiable
+
+Before an event, the dashboard shows, per targeted device, whether its
+manifest for the event's version is cached and every media file is
+verified. Readiness is computed from the device's reported
+`cachedVersion` and media-store state; a red device names the missing
+file. The cron emails the alert list 24 h and 2 h before an event if any
+targeted device is not ready.
+
+### 3.5 External URLs and Church Left
+
+A display's **default content** can be a playlist or an external URL (the
+Prayer Wall). Overrides can also be URLs. The player renders a URL as a
+full-screen iframe inside `FitCanvas` and returns to the default when the
+override's window ends, by the same boundary mechanism that expires
+dated slides, with no human action. This needs the Prayer Wall to permit
+framing by foyer.sainthelen.org (`Content-Security-Policy: frame-ancestors`),
+which is in your control. If a site refuses framing, the Pi fallback is
+agent-driven navigation through Chromium's remote-debugging port on
+localhost (the agent navigates the tab and the watchdog still runs);
+that is built only if needed.
+
+### 3.6 Software updates: signed releases
+
+`/pi/release.json` is generated by the server: `{version, files: [{path,
+sha256, bytes}], builtAt}` and `release.json.sig`, an Ed25519 signature
+made with `RELEASE_SIGNING_KEY` (Vercel env). The public key is handed to
+the device at enrollment and pinned in `/etc/foyer/release.pub`. The agent
+verifies the signature (OpenSSL 3, present on Pi OS Bookworm and later),
+then the hashes of each downloaded file, installs atomically (write to
+temp, rename), and acks with the version now running. An `update` command
+names the target version so a stale manifest cannot roll a device back.
+Hashes delivered alongside the files are not trusted on their own.
+
+**Device settings survive every update.** The installer writes identity
+and secrets at enrollment and never again; rotation, hostname, CEC,
+network and local overrides live in `/etc/foyer/local.env`, which the
+updater does not touch; `foyer.env` (URL, device id) is only rewritten by
+a fresh enrollment. The update path re-runs no installer step that reads
+arguments. Network configuration is not managed by Foyer at all beyond
+reporting it.
+
+### 3.7 HDMI-CEC, optional
+
+`cec: {enabled: false, on: "06:00", off: "23:00"}` per device, off by
+default. When enabled, a separate `foyer-cec.timer` runs `cec-client`
+with a 10-second timeout and logs the result; it never runs in the kiosk
+or agent path, so a TV that ignores CEC (the older Samsung) cannot delay
+or disturb playback. The dashboard shows "CEC: last command failed" as
+information only.
+
+### 3.8 Maintenance mode, alerts, diagnostics
+
+- **Maintenance mode** per device: alerts suppressed, dashboard shows a
+  wrench, optional idle slide instead of the playlist.
+- **Debounced offline alerts**: the existing threshold, plus a device must
+  be back for 5 minutes before the recovery email, and a flapping device
+  gets at most one summary email an hour.
+- **Network diagnostics** in the agent: link type and speed, SSID and
+  signal, packet loss and latency to the gateway and to Foyer (five
+  pings), DNS resolution time; shown on the card and in the daily rollup.
+  A Wi-Fi device with loss over 5 % is flagged.
+- **Playlist activation confirmation**: each device reports the version it
+  is playing; the Publish bar shows "4 of 4 devices on v…" and names
+  stragglers.
+
+## 4. Scheduling
+
+- **Display groups** (`display_groups`, membership); slides and overrides
+  target displays or groups; bulk assignment from the grid.
+- **Overrides** (`overrides`: name, content = slide set | collection |
+  URL, targets, window, priority, recurrence, createdBy). The manifest
+  builder applies the highest-priority active override per display;
+  expiry bumps the version via the boundary mechanism and the default
+  content is back automatically. The existing slide `priority` flag maps
+  to an override of priority 50 so current takeovers keep working.
+- **Recurring schedules**: weekly rules (days, start and end times, until
+  date) expanded into boundaries at publish time for the next 90 days.
+- **Conflict detection**: two overrides with the same priority whose
+  windows overlap on a shared target are refused at save with the names
+  shown; different priorities are allowed and the higher wins.
+- **Emergency announcement**: one form, priority 100, publishes in the
+  same action. **Temporary manual override**: duration picker, countdown
+  on the Displays page, one-click "end now" that restores the default.
+- Previews: side-by-side portrait and landscape in the editor; "preview
+  as this device" uses the device's reported viewport.
+
+## 5. Risks and mitigations
 
 | Risk | Mitigation |
 |---|---|
-| Deployed agents (v1.0.0 on Meaney Hall) talk to the old route with no token | The old route stays for 30 days, forwards into Redis, and queues an `update` command on first contact. v2 agents are pulled by the existing update path. Nothing on a Pi changes by hand. |
-| OptiSigns and Fire TV players cannot hold a secret | Read-only player routes stay unauthenticated but rate limited; the display UUID remains the only thing they know. |
-| Display ids and URLs | Unchanged. Every existing kiosk URL keeps working. |
-| Redis outage | Feature flag `LIVE_STORE=redis|neon`; routes fall back to today's Neon path when Redis errors. Smoke test runs both modes. |
-| Stale manifest at the edge | Versioned immutable URLs; a stale pointer is impossible because the pointer is not cached. Worst case is the heartbeat interval (60 s) between publish and pickup, same as today. |
-| Neon autosuspend cold start | First admin request after idle waits ~0.5 s. The player never waits on Neon. Set autosuspend to 5 minutes once the hot path is off Neon. |
-| Dual device rows | A migration creates one device row per existing display from the last heartbeat; dashboard shows "1 device" until the second one reports. |
-| Service worker caching a bad build | SW version is tied to the deploy id; the smoke test exercises install, offline reload, and update; `PlayerBoundary` reload logic unregisters the SW after three crashes in ten minutes. |
-| Schema changes | Additive only (new tables and nullable columns), applied before the deploy as today. No existing column changes meaning. |
+| Deployed v1 agent (Meaney Hall) | Old route accepted for 30 days; its first contact after the deploy queues an `update` that enrols it in place using a code the admin generates for it; after that the old route returns 410. Nothing done by hand on the Pi. |
+| Rolling to the other three displays | Nothing reaches them until Meaney Hall has run each PR's change for at least 48 h without a new error report. Devices are enrolled one at a time. |
+| Redis outage | Circuit breaker to the Neon fallback with write budgets and backoff; the smoke test runs with the breaker forced open. Degraded mode is visible on the dashboard. |
+| Redis and manifest inconsistency | Pointer written last; cron verifies and repairs; rollback keeps history. |
+| Stale or wrong manifest at the edge | Version hashes every input; immutable URL; a stale pointer cannot be cached (no-store). |
+| Pi disk fills | Free-space floor, cleanup after 7 days unreferenced, refusal and alert rather than a half-written file. |
+| Bad cached build loops | `PlayerBoundary` clears the service worker after repeated crashes; service worker version is tied to the deploy. |
+| Secrets | Only in Vercel env (`PLAYER_KEY_SECRET`, `AGENT_KEY_SECRET`, `RELEASE_SIGNING_KEY`, Upstash URL/token); device secrets under `/etc/foyer` 0600; enrollment codes single-use; Tailscale keys never stored. |
+| Schema | Additive only, applied before deploy; display ids untouched. |
+| Church Left framing | Needs `frame-ancestors` on the Prayer Wall; fallback is agent navigation. |
+| Christmas | Player-affecting PRs stop landing on the other three displays after 19 December; Meaney Hall continues as pilot. Rollback is one click. |
 
-## 6. Implementation plan
+## 6. Delivery: reviewed PRs, in priority order
 
-Each step is a PR that passes `pnpm verify` and the smoke test, ships
-behind a flag where it touches the player, and is verified on the Meaney
-Hall Pi before the Lobby.
+Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
+to `release` only after the Vercel production branch is `release`
+(prerequisite, your side), and runs on Meaney Hall before anything else.
 
-**Phase 1, infrastructure (first).**
-1. Upstash via Vercel Marketplace; `lib/live.ts` with a Redis client and
-   the Neon fallback; rate limiting helper. (small)
-2. Heartbeat and agent routes write to Redis; dashboard reads live state
-   from Redis. Neon writes only on change. Cron reads Redis. (medium)
-3. Version pointer and boundaries on publish; manifest route with
-   immutable caching; player switches to pointer + manifest, old route
-   redirects. (medium)
-4. Command queue with ids, expiry, acks; agent v2 (token, ack, executed-id
-   log); old route shim. Installer writes the token. (medium)
-5. Devices table and per-device rows. (small)
-6. Switch the Vercel production branch to `release` (you).
+**Priority 1: deployment safety and agent security**
+- PR 1 `live-store`: `vercel.json` disables deployments from `main`
+  (only `release` deploys); `lib/live` with Upstash, memory and Neon
+  fallback behind a circuit breaker; rate-limit helper; heartbeat and
+  agent routes write live state to Redis; cron reads Redis; dashboard
+  reads live state from Redis. Unit tests on the memory store, smoke test
+  with the breaker open.
+- PR 2 `devices-and-credentials`: `devices` table; player key and agent
+  token derivation; enrollment code and `/api/enroll`; routes require the
+  right credential (old agent route on a 30-day grace); installer rewrite
+  (enrollment, `local.env`, `--tailscale` reading the key safely, no
+  settings loss on update); agent v2 with journal, acks and the command
+  state machine; signed `release.json` and verified updates.
 
-Expected outcome: Neon idle except for admin use and a handful of writes
-a day; Vercel function duration down by most of its $0.44 a day; the
-dashboard faster.
+**Priority 2: cost**
+- PR 3 `manifests`: version document, immutable manifest route, atomic
+  publish, pointer history and rollback, static display shell, player on
+  pointer + manifest, old route redirect, publish-bar and status-route
+  slimming, daily rollups.
 
-**Phase 2, player.** Service worker with versioned precache and offline
-shell; atomic manifest swap with last-known-good; media failure banning;
-`error.tsx`/`global-error.tsx`; in-page and screenshot watchdogs; kiosk
-launcher starts Chromium without waiting. Smoke test gains offline and
-media-failure scenarios.
+**Priority 3: offline playback and recovery**
+- PR 4 `offline-player`: service worker and shell precache, last-known-
+  good swap, media failure banning, error routes, cursor CSS, in-page
+  watchdog v2, kiosk launcher starts without the network.
+- PR 5 `pi-media-store`: media sha256/bytes in the manifest, agent
+  download/verify/cleanup/free-space, local media server, readiness
+  reporting, screenshot watchdog.
 
-**Phase 3, devices.** Agent v2 vitals set; release manifest with hashes
-and verified updates; `local.env`; Tailscale flag; debounced alerts;
-dashboard card redesign for the new fields.
+**Priority 4: scheduled events before Christmas**
+- PR 6 `overrides`: overrides with priority, windows, recurrence and
+  conflict checks; external URL content; default content per display
+  (Church Left → Prayer Wall); emergency and temporary overrides; event
+  readiness on the dashboard and pre-event alerts.
 
-**Phase 4, scheduling.** Groups, overrides with priority and automatic
-expiry, emergency and temporary overrides, editor preview improvements,
-bulk assignment.
+**Priority 5: device management**
+- PR 7 `dashboard-v2`: the full card, command timeline, maintenance mode,
+  debounced alerts, diagnostics, activation confirmation, CEC option.
 
-**Not proposed**: moving off Vercel or Neon, rewriting the player in
-another framework, or changing the admin's look. Cost and uptime first.
+**Priority 6: usability**
+- PR 8 `groups-and-bulk`: display groups, bulk assignment, preview
+  improvements.
 
-## 7. Questions before Phase 1 starts
+## 7. Remaining architectural concerns (for your decision)
 
-1. Neon: which plan, and what did last month's compute hours come to?
-2. Upstash through the Vercel Marketplace is the simplest install. OK?
-3. The Lobby's second device (the Fire TV stick): is it staying, or is it
-   being replaced by a Pi? It affects whether per-device rows matter now.
-4. Tailscale: do you already have a tailnet, and should the Pis join it?
-5. The `release` production-branch switch in Vercel: shall I assume you
-   will do it before Phase 1 ships?
+1. **Player key in the kiosk URL.** It is the only place OptiSigns and
+   Fire TV can hold anything. It is low privilege and per device, but a
+   photo of the admin's URL field leaks it. Rotation is one click. If you
+   would rather those two devices stay unauthenticated until retirement,
+   say so and they keep working on the display id alone.
+2. **Free-tier Redis has no SLA.** The circuit breaker makes an outage a
+   degraded hour, not a dead screen, but if Upstash's free tier is ever
+   paused for inactivity or quota, heartbeats fall back to Neon until it
+   returns. The pay-as-you-go tier removes that; it is a few dollars.
+3. **Prayer Wall framing** must be allowed on that app, or Church Left
+   needs the agent-navigation fallback, which is more moving parts.
+4. **Chromium's cache eviction** is why media lives in the agent store on
+   Pis; on the two legacy devices, a large scheduled video may still be
+   re-downloaded after eviction. Acceptable while they are being retired.
+5. **Ed25519 verification needs OpenSSL 3** (Pi OS Bookworm and later).
+   Meaney Hall qualifies; an older Buster image would not and the installer
+   will refuse it.
+6. **One Neon endpoint for admin and devices.** Admin cold starts of ~0.5 s
+   after idle are the price of letting Neon sleep. If that annoys, a 1-minute
+   autosuspend instead of 5 costs a little more and feels the same.
