@@ -23,6 +23,7 @@ import {
 } from '@/lib/live/state';
 import { WRITE_BUDGET_MS } from '@/lib/live/neon-kv';
 import { repairPubRecord } from '@/lib/manifest/pointer';
+import { backfillMediaHashes } from '@/lib/media/hash';
 
 /**
  * Server-side fleet helpers: playlist versioning, outage bookkeeping,
@@ -486,6 +487,8 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
     }
   }
 
+  // Last, so a slow Blob fetch can never delay an outage alert.
+  await hourlyMediaHashes(now).catch((err) => console.error('[fleet] media hash backfill failed', err));
   return { checked: all.length, newOutages, alerted, errorAlerts, housekeeping: housekeeping || undefined };
 }
 
@@ -511,6 +514,14 @@ export async function hourlyPointerCheck(now = new Date()): Promise<number> {
     if ((await repairPubRecord(t.id)) !== 'ok') repaired++;
   }
   return repaired;
+}
+
+/** Once an hour, hash a few media rows that lack a content hash. */
+export async function hourlyMediaHashes(now = new Date()): Promise<number> {
+  const hour = now.toISOString().slice(0, 13);
+  const claimed = await live().incr(`global:mediahash:${hour}`, 2 * 3600);
+  if (claimed !== 1) return 0;
+  return backfillMediaHashes(5);
 }
 
 export async function dailyHousekeeping(now = new Date()): Promise<boolean> {

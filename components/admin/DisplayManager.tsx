@@ -966,6 +966,15 @@ function DeviceList({
                   {dv.lastSeenAt ? `seen ${ago(dv.lastSeenAt, now)}` : 'never seen'}
                 </span>
               </div>
+              {info && typeof info.mediaTotal === 'number' && (
+                <span className="text-xs text-navy/60 basis-full" title={info.mediaMissing?.length ? `Missing: ${info.mediaMissing.join(', ')}` : 'Every file the current playlist needs is on the device'}>
+                  {info.mediaReady === info.mediaTotal ? '✓ ' : ''}media {info.mediaReady ?? 0}/{info.mediaTotal} on device
+                  {info.mediaDownloading ? ` · fetching ${info.mediaDownloading}` : ''}
+                  {typeof info.mediaFreeMb === 'number' ? ` · ${Math.round(info.mediaFreeMb / 1024 * 10) / 10} GB free` : ''}
+                  {info.cachedVersion ? ` · cached ${info.cachedVersion.slice(0, 6)}` : ''}
+                  {info.lastStuckRecoveryAt ? ` · stuck frame recovered ${ago(info.lastStuckRecoveryAt, now)}` : ''}
+                </span>
+              )}
               {dv.kind === 'pi' && (
                 <div className="flex items-center gap-1">
                   <Button variant="outline" size="sm" onClick={() => onCommand(dv.id, 'reload')} title="Restart Chromium">

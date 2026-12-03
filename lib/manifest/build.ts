@@ -7,6 +7,7 @@ import { live } from '@/lib/live';
 import { QUIET_HEARTBEAT_SEC, parseQuietHours } from '@/lib/monitoring';
 import { isWithinSchedule } from '@/lib/publish';
 import { canonicalDoc, versionOf, MANIFEST_SCHEMA, type VersionDoc } from './pointer';
+import { extOf } from '@/lib/media/hash';
 
 /**
  * A manifest is everything one display needs to play: the slides in
@@ -39,8 +40,9 @@ export interface Manifest {
   upcoming: EligibleSlide[];
   theme: ManifestTheme;
   quietHours: { from: number; to: number; tz: string; heartbeatSec: number } | null;
-  /** Every media URL the slides (current and upcoming) reference. */
-  media: { url: string }[];
+  /** Every media URL the slides (current and upcoming) reference, with the
+   *  content hash and size when known (a Pi stores files by hash). */
+  media: { url: string; sha256?: string; bytes?: number; ext?: string }[];
 }
 
 const MANIFEST_TTL_SEC = 30 * 24 * 3600;
@@ -108,6 +110,7 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
   }
   const mediaRows = mediaIds.size ? await db.query.media.findMany({ where: inArray(media.id, [...mediaIds]) }) : [];
   const mediaMap = new Map(mediaRows.map((m) => [m.id, m.blobUrl]));
+  const hashByUrl = new Map(mediaRows.filter((m) => m.sha256).map((m) => [m.blobUrl, { sha256: m.sha256 as string, bytes: m.bytes ?? undefined }]));
   const logoUrl = tenantSettings?.logoMediaId ? (mediaMap.get(tenantSettings.logoMediaId) ?? null) : null;
 
   const urls = new Set<string>();
@@ -158,7 +161,10 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
       logoUrl,
     },
     quietHours: quiet ? { ...quiet, heartbeatSec: QUIET_HEARTBEAT_SEC } : null,
-    media: [...urls].sort().map((url) => ({ url })),
+    media: [...urls].sort().map((url) => {
+      const h = hashByUrl.get(url);
+      return h ? { url, sha256: h.sha256, bytes: h.bytes, ext: extOf(url) } : { url };
+    }),
   };
 }
 

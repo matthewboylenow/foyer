@@ -16,7 +16,9 @@ import path from 'node:path';
  * served unsigned.
  */
 
-export const RELEASE_FILES = ['pi/foyer-agent.sh', 'pi/install.sh'] as const;
+/** Every file a verified update installs. A change to any of them needs an
+ *  AGENT_VERSION bump in foyer-agent.sh, or devices answer "already on". */
+export const RELEASE_FILES = ['pi/foyer-agent.sh', 'pi/install.sh', 'pi/foyer-media-server.py'] as const;
 
 export interface ReleaseManifest {
   version: string;

@@ -41,7 +41,7 @@ export interface PubRecord {
  * one, a fix in how slides are resolved). The manifest URL is immutable
  * and cached for a year, so the bytes may only change when the URL does.
  */
-export const MANIFEST_SCHEMA = 1;
+export const MANIFEST_SCHEMA = 2;
 
 /** The quiet-hours policy ships inside the manifest, so its spec is an
  *  input to the version. Read from the environment until it moves to settings. */

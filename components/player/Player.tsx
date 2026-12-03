@@ -10,6 +10,7 @@ import { ManifestTheme } from './ManifestTheme';
 import type { ManifestTheme as Theme } from '@/lib/manifest/build';
 import { precacheMedia } from '@/lib/player/sw-client';
 import { mediaUrlsOf } from '@/lib/player/media';
+import { localMediaMap, remapResolved, type ManifestMediaEntry } from '@/lib/player/local-media';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
@@ -45,8 +46,8 @@ type ApiResponse = {
   /** From the server: when to beat slowly (overnight). */
   quietHours?: { from: number; to: number; tz: string; heartbeatSec: number } | null;
   slides: PlayerSlide[];
-  /** Every media URL the slides reference (lib/manifest/build.ts). */
-  media?: { url: string }[] | null;
+  /** Every media URL the slides reference, with hashes when known (lib/manifest/build.ts). */
+  media?: ManifestMediaEntry[] | null;
   /** Manifest version (lib/manifest/pointer.ts). */
   version?: string | null;
   /** Tenant theme shipped with the manifest (lib/manifest/build.ts). */
@@ -81,6 +82,13 @@ async function fetchPlaylist(displayId: string, knownVersion: string | null, ini
   if (!m.ok) return null;
   const manifest = (await m.json()) as ApiResponse;
   return manifest?.slides ? manifest : null;
+}
+
+/** The slides as they go on screen: media the Pi holds locally is played
+ *  from 127.0.0.1, the rest from the CDN. */
+async function forScreen(data: ApiResponse): Promise<PlayerSlide[]> {
+  const map = await localMediaMap(data.media ?? []);
+  return remapResolved(data.slides, map);
 }
 
 const HEARTBEAT_MS = 60_000;
@@ -248,8 +256,9 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
             quietRef.current = data.quietHours ?? null;
             setTheme(data.theme ?? null);
             setOrientation(data.orientation);
-            setSlides(data.slides);
-            setPool(buildShuffledPool(data.slides));
+            const shown = await forScreen(data);
+            setSlides(shown);
+            setPool(buildShuffledPool(shown));
             setReady(true);
             return;
           }
@@ -264,8 +273,9 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         quietRef.current = cached.quietHours ?? null;
         setTheme(cached.theme ?? null);
         setOrientation(cached.orientation);
-        setSlides(cached.slides);
-        setPool(buildShuffledPool(cached.slides));
+        const shown = await forScreen(cached);
+        setSlides(shown);
+        setPool(buildShuffledPool(shown));
       } else {
         setSlides([FALLBACK_SLIDE]);
         setPool([FALLBACK_SLIDE]);
@@ -320,7 +330,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       // immediately so subsequent renders use the new aspect / templates.
       setOrientation((prev) => (data.orientation !== prev ? data.orientation : prev));
       if (slidesHaveChanged(slidesRef.current, data.slides)) {
-        queuedSlidesRef.current = data.slides;
+        queuedSlidesRef.current = await forScreen(data);
       }
       // Theme and orientation changes count too: an offline reload must
       // come back with what is on screen now.

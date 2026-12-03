@@ -43,3 +43,7 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 render-check/
+
+# Python bytecode (the Pi media server is compile-checked in tests)
+__pycache__/
+*.pyc

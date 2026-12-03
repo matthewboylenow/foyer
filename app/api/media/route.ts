@@ -4,6 +4,7 @@ import { db } from '@/lib/db/client';
 import { media } from '@/lib/db/schema';
 import { getCurrentTenant } from '@/lib/tenant';
 import { getMediaByTenant } from '@/lib/db/queries';
+import { hashUrl } from '@/lib/media/hash';
 
 export async function GET(req: Request) {
   const session = await auth();
@@ -56,6 +57,9 @@ export async function POST(req: Request) {
     return Response.json({ error: 'Bad type' }, { status: 400 });
   }
 
+  // Hash now so the manifest can list it for the Pis; if Blob is slow the
+  // hourly backfill fills it in.
+  const hashed = await hashUrl(body.blobUrl).catch(() => null);
   const [row] = await db
     .insert(media)
     .values({
@@ -63,7 +67,8 @@ export async function POST(req: Request) {
       type: body.type,
       blobUrl: body.blobUrl,
       filename: body.filename,
-      bytes: body.bytes ?? null,
+      bytes: hashed?.bytes ?? body.bytes ?? null,
+      sha256: hashed?.sha256 ?? null,
       uploadedBy: session?.user?.email ?? null,
     })
     .returning();
