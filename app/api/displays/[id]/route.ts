@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { invalidateDisplayCache } from '@/lib/fleet';
-import { uncache } from '@/lib/live/state';
+import { forgetDisplay, uncache } from '@/lib/live/state';
 import { displays } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
@@ -19,7 +19,7 @@ export async function PATCH(
   // Tenant isolation: an admin may only touch their own tenant's displays.
   const tenant = await getCurrentTenant();
   const existing = await db.query.displays.findFirst({ where: eq(displays.id, id) });
-  if (!existing || (tenant && existing.tenantId !== tenant.id)) {
+  if (!tenant || !existing || existing.tenantId !== tenant.id) {
     return Response.json({ error: 'Not found' }, { status: 404 });
   }
   const body = await req.json();
@@ -52,10 +52,10 @@ export async function DELETE(
   const { id } = await params;
   const tenant = await getCurrentTenant();
   const existing = await db.query.displays.findFirst({ where: eq(displays.id, id) });
-  if (!existing || (tenant && existing.tenantId !== tenant.id)) {
+  if (!tenant || !existing || existing.tenantId !== tenant.id) {
     return Response.json({ error: 'Not found' }, { status: 404 });
   }
   await db.delete(displays).where(eq(displays.id, id));
-  await Promise.all([invalidateDisplayCache(id), uncache('global', 'displays:active')]);
+  await Promise.all([invalidateDisplayCache(id), uncache('global', 'displays:active'), forgetDisplay({ tenantId: existing.tenantId, id })]);
   return new Response(null, { status: 204 });
 }

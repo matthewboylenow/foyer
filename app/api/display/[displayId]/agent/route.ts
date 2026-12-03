@@ -1,10 +1,10 @@
 import { db } from '@/lib/db/client';
 import { displays, displayEvents } from '@/lib/db/schema';
-import type { AgentInfo } from '@/lib/db/schema';
+import type { AgentCommand, AgentInfo } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
 import { getDisplayCached, invalidateDisplayCache } from '@/lib/fleet';
-import { rateLimit } from '@/lib/live';
-import { recordAgent, takeAgentCommand } from '@/lib/live/state';
+import { checkin } from '@/lib/live/state';
+import { isAgentCommand } from '@/lib/fleet';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
@@ -21,9 +21,12 @@ const NO_STORE = { 'Cache-Control': 'no-store' };
  * full command state machine (ids, expiry, acks) are PR 2; this route
  * keeps the v1 agent working unchanged until then.
  *
- * Vitals go to the live store, never to Neon. Neon is written exactly
- * once per device: the first check-in flips hardware to 'pi' and records
- * the install event. A queued command is handed out once and cleared.
+ * Vitals go to the live store, never to Neon, in one store command that
+ * also hands out the queued command. Check-ins closer than twelve seconds
+ * apart are refused. Neon is touched once per device: on the first
+ * check-in the store has seen, which flips hardware to 'pi' and records
+ * the install event for a new Pi, and hands over a command that was still
+ * queued in the old Neon column when the live store took over.
  */
 export async function POST(
   req: Request,
@@ -31,10 +34,6 @@ export async function POST(
 ) {
   const { displayId } = await params;
   const now = new Date();
-
-  if (!(await rateLimit(`agent:${displayId}`, 4, 60))) {
-    return Response.json({ error: 'Too many check-ins' }, { status: 429, headers: NO_STORE });
-  }
 
   let info: AgentInfo = {};
   try {
@@ -48,21 +47,48 @@ export async function POST(
   if (!existing) return Response.json({ error: 'Unknown display' }, { status: 404, headers: NO_STORE });
 
   const scope = { tenantId: existing.tenantId, id: displayId };
-  const [{ first }, queued] = await Promise.all([recordAgent(scope, info, now), takeAgentCommand(scope)]);
+  let r;
+  try {
+    r = await checkin(scope, info, now);
+  } catch (err) {
+    console.error('[agent] live store failed', err);
+    return Response.json({ ok: false, command: null }, { headers: NO_STORE });
+  }
+  if (r.limited) return Response.json({ error: 'Too many check-ins' }, { status: 429, headers: NO_STORE });
 
-  if (first && existing.hardware !== 'pi') {
-    await db.update(displays).set({ hardware: 'pi', agentLastSeenAt: now }).where(eq(displays.id, displayId));
-    await db.insert(displayEvents).values({
-      tenantId: existing.tenantId,
-      displayId,
-      kind: 'agent_installed',
-      at: now,
-      meta: { hostname: info.hostname ?? null, model: info.model ?? null },
-    });
-    await invalidateDisplayCache(displayId);
+  let command: AgentCommand | null = r.command?.command ?? null;
+  if (r.first) {
+    if (existing.hardware !== 'pi') {
+      await db.update(displays).set({ hardware: 'pi', agentLastSeenAt: now }).where(eq(displays.id, displayId));
+      await db.insert(displayEvents).values({
+        tenantId: existing.tenantId,
+        displayId,
+        kind: 'agent_installed',
+        at: now,
+        meta: { hostname: info.hostname ?? null, model: info.model ?? null },
+      });
+      await invalidateDisplayCache(displayId);
+    }
+    // Hand over a command still queued in the old Neon column (the v1 path).
+    command = command ?? (await handOverLegacyCommand(displayId));
   }
 
-  return Response.json({ ok: true, command: queued?.command ?? null }, { headers: NO_STORE });
+  return Response.json({ ok: true, command }, { headers: NO_STORE });
+}
+
+async function handOverLegacyCommand(displayId: string): Promise<AgentCommand | null> {
+  try {
+    const row = await db.query.displays.findFirst({ where: eq(displays.id, displayId), columns: { pendingCommand: true } });
+    if (!row?.pendingCommand) return null;
+    await db
+      .update(displays)
+      .set({ pendingCommand: null, pendingCommandAt: null, pendingCommandBy: null })
+      .where(eq(displays.id, displayId));
+    return isAgentCommand(row.pendingCommand) ? row.pendingCommand : null;
+  } catch (err) {
+    console.error('[agent] legacy command hand-over failed', err);
+    return null;
+  }
 }
 
 /** Keep only known keys, coerce types, and cap string lengths. */

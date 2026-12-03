@@ -1,4 +1,4 @@
-import type { Fields, LiveStore } from './store';
+import type { BeatRequest, CheckinRequest, Fields, LiveStore } from './store';
 
 /**
  * Primary store (Redis) with a circuit breaker in front of a fallback
@@ -120,5 +120,17 @@ export class ResilientStore implements LiveStore {
   }
   hgetallMany(keys: string[]) {
     return this.run((s) => s.hgetallMany(keys));
+  }
+  mget(keys: string[]) {
+    return this.run((s) => s.mget(keys));
+  }
+  getdel(key: string) {
+    return this.run((s) => s.getdel(key));
+  }
+  beat(req: BeatRequest) {
+    return this.run((s) => s.beat(req));
+  }
+  checkin(req: CheckinRequest) {
+    return this.run((s) => s.checkin(req));
   }
 }

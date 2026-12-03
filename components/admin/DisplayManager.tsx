@@ -586,7 +586,7 @@ function DisplayCard({
                       : status.pendingCommand === 'screenshot'
                         ? 'Screenshot queued'
                         : 'Agent update queued'}
-                  {' · '}sent {ago(status.pendingCommandAt, now)}, the screen picks it up within a minute
+                  {' · '}sent {ago(status.pendingCommandAt, now)}, the screen picks it up within a minute (or it expires after ten)
                 </Notice>
               )}
               {chromiumDown && (

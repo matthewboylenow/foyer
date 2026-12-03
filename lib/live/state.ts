@@ -63,22 +63,63 @@ function parseLive(h: Record<string, string> | null): PlayerLive | null {
   };
 }
 
-/** One heartbeat: merges into the display's live hash. slideSince only
- *  moves when the slide actually changed, so "on screen for 12 s" stays
- *  honest across reloads. Returns the state before this beat. */
-export async function recordHeartbeat(
+/** Keys the heartbeat reads in the same round trip as it writes. */
+export function versionCacheName(displayId: string): string {
+  return `version:${displayId}`;
+}
+
+export interface HeartbeatResult {
+  limited: boolean;
+  /** State before this beat; null on the first beat the store has seen. */
+  prev: PlayerLive | null;
+  reload: boolean;
+  /** Cached playlist version, if the cache held one. */
+  cachedVersion: string | null;
+  /** When an outage is open for this display (mirrors displays.offline_since). */
+  offlineSince: Date | null;
+}
+
+/** Minimum spacing between beats the store will record (the rate limit,
+ *  without a separate counter: the hash's own lastBeat is the window). */
+export const MIN_BEAT_INTERVAL_MS = 12_000;
+
+/**
+ * One heartbeat, one store command: merges liveness, slide and viewport
+ * into the display's live hash (slideSince only moves when the slide
+ * changed), takes the reload flag, and reads the version cache and the
+ * open-outage flag in the same round trip.
+ */
+export async function heartbeat(
   scope: Scope,
   beat: { slideId: string | null; viewport: DisplayViewport | null },
   now = new Date(),
-): Promise<PlayerLive | null> {
-  const prev = parseLive(await live().hgetall(k.live(scope)));
-  const slideChanged = !!beat.slideId && beat.slideId !== prev?.slideId;
-  const fields: Record<string, string> = { lastBeat: String(now.getTime()) };
-  if (beat.slideId) fields.slideId = beat.slideId;
-  if (slideChanged || !prev?.slideSince) fields.slideSince = String(now.getTime());
-  if (beat.viewport) fields.viewport = JSON.stringify(beat.viewport);
-  await live().hset(k.live(scope), fields, DAY);
-  return prev;
+): Promise<HeartbeatResult> {
+  const r = await live().beat({
+    liveKey: k.live(scope),
+    reloadKey: k.reload(scope),
+    getKeys: [k.cache(scope.tenantId, versionCacheName(scope.id)), k.offline(scope)],
+    now: now.getTime(),
+    slideId: beat.slideId,
+    viewport: beat.viewport ? JSON.stringify(beat.viewport) : null,
+    minIntervalMs: MIN_BEAT_INTERVAL_MS,
+  });
+  const [versionJson, offline] = r.gets;
+  let cachedVersion: string | null = null;
+  if (versionJson) {
+    try {
+      cachedVersion = JSON.parse(versionJson) as string | null;
+    } catch {
+      cachedVersion = null;
+    }
+  }
+  const offlineMs = num(offline);
+  return {
+    limited: r.limited,
+    prev: parseLive(r.prev),
+    reload: r.reload,
+    cachedVersion,
+    offlineSince: offlineMs === null ? null : new Date(offlineMs),
+  };
 }
 
 export async function getPlayerLive(scope: Scope): Promise<PlayerLive | null> {
@@ -110,11 +151,32 @@ function parseAgent(h: Record<string, string> | null): AgentLive | null {
   return { lastSeen: new Date(lastSeen), info };
 }
 
-/** Returns true when this is the first check-in the store has seen. */
-export async function recordAgent(scope: Scope, info: AgentInfo, now = new Date()): Promise<{ first: boolean }> {
-  const prev = await live().hgetall(k.agent(scope));
-  await live().hset(k.agent(scope), { lastSeen: String(now.getTime()), info: JSON.stringify(info) }, DAY);
-  return { first: !prev };
+export interface CheckinResult {
+  limited: boolean;
+  /** The store had never seen this agent (first contact, or after a store wipe). */
+  first: boolean;
+  command: QueuedCommand | null;
+}
+
+/** One agent check-in, one store command: vitals in, the queued command out. */
+export async function checkin(scope: Scope, info: AgentInfo, now = new Date()): Promise<CheckinResult> {
+  const r = await live().checkin({
+    agentKey: k.agent(scope),
+    cmdKey: k.cmd(scope),
+    getKeys: [],
+    now: now.getTime(),
+    info: JSON.stringify(info),
+    minIntervalMs: MIN_BEAT_INTERVAL_MS,
+  });
+  let command: QueuedCommand | null = null;
+  if (r.command) {
+    try {
+      command = JSON.parse(r.command) as QueuedCommand;
+    } catch {
+      command = null;
+    }
+  }
+  return { limited: r.limited, first: r.first, command };
 }
 
 export async function getAgentLive(scope: Scope): Promise<AgentLive | null> {
@@ -124,6 +186,11 @@ export async function getAgentLive(scope: Scope): Promise<AgentLive | null> {
 export async function getAgentLiveMany(scopes: Scope[]): Promise<(AgentLive | null)[]> {
   const rows = await live().hgetallMany(scopes.map(k.agent));
   return rows.map(parseAgent);
+}
+
+/** Drop every live key for a display (on delete). */
+export async function forgetDisplay(scope: Scope): Promise<void> {
+  await Promise.all([k.live(scope), k.agent(scope), k.reload(scope), k.cmd(scope), k.offline(scope), k.lastLoad(scope)].map((key) => live().del(key)));
 }
 
 // ─── Reload flag and the one-slot command (full state machine: next PR) ─────
@@ -136,10 +203,7 @@ export async function requestReload(scope: Scope): Promise<void> {
 
 /** Read-and-clear. */
 export async function takeReload(scope: Scope): Promise<boolean> {
-  const v = await live().get(k.reload(scope));
-  if (!v) return false;
-  await live().del(k.reload(scope));
-  return true;
+  return (await live().getdel(k.reload(scope))) !== null;
 }
 
 export interface QueuedCommand {
@@ -157,9 +221,8 @@ export async function queueAgentCommand(scope: Scope, command: AgentCommand, by:
 }
 
 export async function takeAgentCommand(scope: Scope): Promise<QueuedCommand | null> {
-  const v = await live().get(k.cmd(scope));
+  const v = await live().getdel(k.cmd(scope));
   if (!v) return null;
-  await live().del(k.cmd(scope));
   try {
     return JSON.parse(v) as QueuedCommand;
   } catch {
@@ -248,10 +311,17 @@ export async function getOfflineFlag(scope: Scope): Promise<Date | null> {
 
 // ─── Short JSON caches (history for the dashboard, playlist version) ────────
 
-export async function cached<T>(tenantId: string, name: string, ttlSec: number, compute: () => Promise<T>): Promise<T> {
+export async function cached<T>(
+  tenantId: string,
+  name: string,
+  ttlSec: number,
+  compute: () => Promise<T>,
+  /** A value already read from the store in an earlier round trip (undefined = read it here). */
+  preRead?: string | null,
+): Promise<T> {
   const key = k.cache(tenantId, name);
   try {
-    const hit = await live().get(key);
+    const hit = preRead === undefined ? await live().get(key) : preRead;
     if (hit) return JSON.parse(hit) as T;
   } catch (err) {
     console.error('[live] cache read failed:', (err as Error).message);

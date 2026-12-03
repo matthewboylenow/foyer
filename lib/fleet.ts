@@ -10,7 +10,7 @@ import {
   type Outage,
 } from '@/lib/monitoring';
 import { getResend, resolveFromAddress } from '@/lib/email';
-import { live } from '@/lib/live';
+import { live, liveDegraded } from '@/lib/live';
 import {
   cached,
   clearOfflineFlag,
@@ -20,7 +20,9 @@ import {
   requestReload,
   setOfflineFlag,
   uncache,
+  versionCacheName,
 } from '@/lib/live/state';
+import { WRITE_BUDGET_MS } from '@/lib/live/neon-kv';
 
 /**
  * Server-side fleet helpers: playlist versioning, outage bookkeeping,
@@ -57,13 +59,15 @@ const VERSION_CACHE_SEC = 60;
 
 export async function invalidateVersionCache(tenantId: string): Promise<void> {
   const rows = await db.query.displays.findMany({ where: eq(displays.tenantId, tenantId), columns: { id: true } });
-  await Promise.all(rows.map((d) => uncache(tenantId, `version:${d.id}`)));
+  await Promise.all(rows.map((d) => uncache(tenantId, versionCacheName(d.id))));
 }
 
-export async function computePlaylistVersion(displayId: string): Promise<string | null> {
+/** `preRead`: the cache value if the caller already fetched it in an
+ *  earlier round trip (the heartbeat does), so a hit costs nothing. */
+export async function computePlaylistVersion(displayId: string, preRead?: string | null): Promise<string | null> {
   const display = await getDisplayCached(displayId);
   if (!display) return null;
-  return cached(display.tenantId, `version:${displayId}`, VERSION_CACHE_SEC, () => computePlaylistVersionUncached(displayId));
+  return cached(display.tenantId, versionCacheName(displayId), VERSION_CACHE_SEC, () => computePlaylistVersionUncached(displayId), preRead);
 }
 
 // ─── Display row cache ───────────────────────────────────────────────────────
@@ -74,29 +78,39 @@ export type DisplayCore = Pick<Display, 'id' | 'tenantId' | 'name' | 'active' | 
 const DISPLAY_CACHE_SEC = 10 * 60;
 
 /**
- * The display row, cached in the live store for ten minutes, so the
- * heartbeat and agent routes answer "is this a real display, which
- * tenant, is there an open outage" without a Neon read. Anything that
- * changes those fields (admin edits, outage open/close) calls
- * invalidateDisplayCache. Unknown ids are cached for a minute so a
- * mistyped kiosk URL cannot hammer Neon.
+ * The display row, cached for ten minutes in this instance's memory and in
+ * the live store, so the heartbeat and agent routes answer "is this a
+ * real display, which tenant, what hardware" with no Neon read and, on a
+ * warm instance, no store read either. Only slow-changing fields are
+ * carried; liveness and the open-outage flag are read from the store
+ * every time, never from here. Admin edits and the agent's first contact
+ * invalidate the store copy; the in-memory copy ages out within ten
+ * minutes on its own (a stale `active` or `orientation` for that long is
+ * harmless: both only affect what the playlist route serves next).
+ * Unknown ids are cached too (for the same ten minutes) so a mistyped
+ * kiosk URL cannot hammer Neon.
  */
+const memoryDisplays = new Map<string, { at: number; d: DisplayCore | null }>();
+
 export async function getDisplayCached(displayId: string): Promise<DisplayCore | null> {
   if (!/^[0-9a-f-]{36}$/i.test(displayId)) return null;
+  const mem = memoryDisplays.get(displayId);
+  if (mem && Date.now() - mem.at < DISPLAY_CACHE_SEC * 1000) return mem.d;
   // The cache key must not depend on the tenant we do not know yet, so
   // display lookups live under a reserved "global" scope.
   const hit = await cached<{ d: DisplayCore | null }>('global', `display:${displayId}`, DISPLAY_CACHE_SEC, async () => {
     const row = await db.query.displays.findFirst({
       where: eq(displays.id, displayId),
-      columns: { id: true, tenantId: true, name: true, active: true, orientation: true, hardware: true, offlineSince: true },
+      columns: { id: true, tenantId: true, name: true, active: true, orientation: true, hardware: true },
     });
-    return { d: row ?? null };
+    return { d: row ? { ...row, offlineSince: null } : null };
   });
-  if (hit.d?.offlineSince) hit.d.offlineSince = new Date(hit.d.offlineSince);
+  memoryDisplays.set(displayId, { at: Date.now(), d: hit.d });
   return hit.d;
 }
 
 export async function invalidateDisplayCache(displayId: string): Promise<void> {
+  memoryDisplays.delete(displayId);
   await uncache('global', `display:${displayId}`);
 }
 
@@ -165,10 +179,16 @@ async function computePlaylistVersionUncached(displayId: string): Promise<string
 export async function noteOfflineIfSilent(display: Display, lastBeat: Date | null, now = new Date()): Promise<Display> {
   if (display.offlineSince) return display;
   if (!display.active) return display;
-  // A display that has never heart-beat is "not set up yet", not an outage.
-  const lastMs = lastBeat?.getTime() ?? (display.lastHeartbeatAt ? new Date(display.lastHeartbeatAt).getTime() : null);
-  if (lastMs === null) return display;
-  if ((now.getTime() - lastMs) / 1000 <= offlineAfterSec(now)) return display;
+  // Only the live store's beat counts. No beat in the store means either
+  // the display has never checked in ("not set up yet") or the store was
+  // just wiped, and in both cases the next minute's beat settles it; the
+  // stale Neon copy must not open an outage on its own.
+  if (!lastBeat) return display;
+  const lastMs = lastBeat.getTime();
+  // In degraded mode beats land in Neon at most every WRITE_BUDGET_MS, so
+  // the threshold stretches by that much.
+  const grace = liveDegraded() ? WRITE_BUDGET_MS / 1000 : 0;
+  if ((now.getTime() - lastMs) / 1000 <= offlineAfterSec(now) + grace) return display;
 
   const since = new Date(lastMs);
   // Guard against a concurrent writer (cron + status request at once):
@@ -188,7 +208,7 @@ export async function noteOfflineIfSilent(display: Display, lastBeat: Date | nul
     at: since,
   });
   const scope = { tenantId: display.tenantId, id: display.id };
-  await Promise.all([setOfflineFlag(scope, since), invalidateDisplayCache(display.id)]);
+  await Promise.all([setOfflineFlag(scope, since), invalidateDisplayCache(display.id), uncache('global', 'displays:active')]);
   return updated;
 }
 
@@ -200,7 +220,7 @@ export async function noteOfflineIfSilent(display: Display, lastBeat: Date | nul
 export async function resolveOutage(display: DisplayCore, now = new Date()): Promise<void> {
   if (!display.offlineSince) return;
   const scope = { tenantId: display.tenantId, id: display.id };
-  await Promise.all([clearOfflineFlag(scope), invalidateDisplayCache(display.id)]);
+  await Promise.all([clearOfflineFlag(scope), invalidateDisplayCache(display.id), uncache('global', 'displays:active')]);
 
   const [open] = await db
     .select()
@@ -485,8 +505,15 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
   const settingsByTenant = new Map<string, Settings | undefined>();
 
   for (const [i, d] of all.entries()) {
+    const beat = lives[i]?.lastBeat ?? null;
+    // Self-heal: an outage is open in Neon but the display is beating
+    // (the closing beat lost a race, or the store's flag was wiped).
+    if (d.offlineSince && beat && (now.getTime() - beat.getTime()) / 1000 <= offlineAfterSec(now)) {
+      await resolveOutage(d, now).catch((err) => console.error('[fleet] reconcile failed', err));
+      continue;
+    }
     const before = d.offlineSince;
-    const after = await noteOfflineIfSilent(d, lives[i]?.lastBeat ?? null, now);
+    const after = await noteOfflineIfSilent(d, beat, now);
     if (!before && after.offlineSince) newOutages++;
     if (!after.offlineSince) continue;
 

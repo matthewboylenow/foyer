@@ -68,15 +68,20 @@ to 150 ms each, two to five per request, ~6,000 requests a day). Blob
 transfer, November's problem, is now $0.014 a day. Everything else is
 pennies. Expected after Phase 1: Function Duration under $0.10 a day.
 
-**Upstash Redis (new).** Estimate for four Pis, 24/7: player heartbeat
-and agent check-in each once a minute, each one `EVAL` (the whole
-read-modify-write in one scripted command): 2 × 1,440 × 4 = 11,520
-commands a day. Cron every 5 minutes reading four hashes: ~1,500. Admin
-open two hours a day: ~2,000. Total ≈ 15,000 a day ≈ 450,000 a month,
-inside the Marketplace free tier (500,000 commands a month). If it goes
-over, pay-as-you-go is about $0.20 per 100,000 commands, so a worst case
-of 1.2 M commands is ≈ $2.50 a month. Start on the free tier with a budget
-alert.
+**Upstash Redis (new).** Each player heartbeat and each agent check-in is
+one scripted command (`EVAL`: read the hash, write it, take the flag or
+command, read the version cache, all server-side), plus a display-row
+cache read on a cold function instance. Four Pis, 24/7, with quiet-hour
+heartbeats: ≈ 1,060 beats + 1,440 check-ins a day per Pi ≈ 10,000
+commands a day for the fleet; cron reading four hashes every five
+minutes ≈ 1,500; admin open two hours a day ≈ 2,000. Total ≈ 13,500 a
+day ≈ 400,000 a month. The Marketplace free tier is 500,000 commands a
+month, so the fleet fits, but with little margin once the dashboard is
+open more or a fifth screen arrives. Recommendation: start on the free
+tier with the budget alert on, and move to pay-as-you-go ($0.20 per
+100,000 commands, so ≈ $1 to $3 a month) the first month it trips,
+because the alternative when the quota is exhausted is the Neon fallback
+carrying the full load for the rest of the day.
 
 ### Reliability gaps found
 

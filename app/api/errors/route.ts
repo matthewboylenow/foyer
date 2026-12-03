@@ -47,11 +47,15 @@ export async function POST(req: Request) {
     // display (and per source for reports without one). The burst counter
     // the cron reads for alert emails is bumped before the limit so a
     // flood still trips the alert.
+    let bucket = `src:${source}:${(req.headers.get('x-forwarded-for') ?? 'local').split(',')[0].trim()}`;
     if (displayId) {
       const d = await getDisplayCached(displayId).catch(() => null);
-      if (d) await countPlayerError({ tenantId: d.tenantId, id: d.id }).catch(() => {});
+      if (d) {
+        await countPlayerError({ tenantId: d.tenantId, id: d.id }).catch(() => {});
+        bucket = `${d.tenantId}:${d.id}`;
+      }
     }
-    if (!(await rateLimit(`err:${displayId ?? source}`, 20, 3600))) {
+    if (!(await rateLimit(`err:${bucket}`, 20, 3600))) {
       return Response.json({ ok: false, limited: true }, { status: 200, headers: { 'Cache-Control': 'no-store' } });
     }
 

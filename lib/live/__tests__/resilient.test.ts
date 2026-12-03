@@ -9,12 +9,16 @@ function flaky(clock: () => number) {
   const store: LiveStore = {
     name: 'flaky',
     get: (k) => guard(() => inner.get(k)),
+    mget: (ks) => guard(() => inner.mget(ks)),
     set: (k, v, ttl) => guard(() => inner.set(k, v, ttl)),
     del: (k) => guard(() => inner.del(k)),
+    getdel: (k) => guard(() => inner.getdel(k)),
     hset: (k, f, ttl) => guard(() => inner.hset(k, f, ttl)),
     hgetall: (k) => guard(() => inner.hgetall(k)),
     incr: (k, ttl) => guard(() => inner.incr(k, ttl)),
     hgetallMany: (ks) => guard(() => inner.hgetallMany(ks)),
+    beat: (r) => guard(() => inner.beat(r)),
+    checkin: (r) => guard(() => inner.checkin(r)),
   };
   async function guard<T>(f: () => Promise<T>): Promise<T> {
     state.calls++;

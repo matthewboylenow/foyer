@@ -2,11 +2,12 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { MemoryStore } from '../store';
 import { setLiveStore, rateLimit } from '../index';
 import {
-  recordHeartbeat,
+  heartbeat,
   getPlayerLive,
   getPlayerLiveMany,
-  recordAgent,
+  checkin,
   getAgentLive,
+  forgetDisplay,
   requestReload,
   takeReload,
   queueAgentCommand,
@@ -72,30 +73,58 @@ describe('live state helpers', () => {
 
   it('heartbeat keeps slideSince until the slide changes', async () => {
     const now = new Date(t);
-    await recordHeartbeat(scope, { slideId: 's1', viewport: { w: 1080, h: 1920, dpr: 1 } }, now);
+    const first = await heartbeat(scope, { slideId: 's1', viewport: { w: 1080, h: 1920, dpr: 1 } }, now);
+    expect(first.prev).toBeNull();
     t += 60_000;
-    await recordHeartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    const second = await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    expect(second.prev?.slideId).toBe('s1');
     let live = await getPlayerLive(scope);
     expect(live?.slideSince?.getTime()).toBe(now.getTime());
     expect(live?.lastBeat.getTime()).toBe(t);
     expect(live?.viewport).toEqual({ w: 1080, h: 1920, dpr: 1 });
     t += 60_000;
-    await recordHeartbeat(scope, { slideId: 's2', viewport: null }, new Date(t));
+    await heartbeat(scope, { slideId: 's2', viewport: null }, new Date(t));
     live = await getPlayerLive(scope);
     expect(live?.slideId).toBe('s2');
     expect(live?.slideSince?.getTime()).toBe(t);
   });
 
+  it('heartbeat refuses beats closer than twelve seconds and reads the version cache and offline flag', async () => {
+    await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    t += 5_000;
+    expect((await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t))).limited).toBe(true);
+    t += 10_000;
+    await cached('tenant-a', 'version:disp-1', 60, async () => 'v9');
+    await setOfflineFlag(scope, new Date(t - 600_000));
+    const r = await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    expect(r.limited).toBe(false);
+    expect(r.cachedVersion).toBe('v9');
+    expect(r.offlineSince?.getTime()).toBe(t - 600_000);
+  });
+
   it('keys are tenant-scoped: same display id under another tenant is separate', async () => {
-    await recordHeartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
     expect(await getPlayerLive(other)).toBeNull();
     expect(await getPlayerLiveMany([scope, other])).toMatchObject([{ slideId: 's1' }, null]);
   });
 
-  it('agent check-in reports first contact once', async () => {
-    expect(await recordAgent(scope, { hostname: 'pi' })).toEqual({ first: true });
-    expect(await recordAgent(scope, { hostname: 'pi', cpuTempC: 44 })).toEqual({ first: false });
+  it('agent check-in reports first contact once and hands out the queued command', async () => {
+    expect(await checkin(scope, { hostname: 'pi' }, new Date(t))).toMatchObject({ first: true, command: null, limited: false });
+    t += 60_000;
+    await queueAgentCommand(scope, 'reboot', 'matt', new Date(t));
+    const r = await checkin(scope, { hostname: 'pi', cpuTempC: 44 }, new Date(t));
+    expect(r).toMatchObject({ first: false, command: { command: 'reboot', by: 'matt' } });
     expect((await getAgentLive(scope))?.info).toEqual({ hostname: 'pi', cpuTempC: 44 });
+    t += 1_000;
+    expect((await checkin(scope, {}, new Date(t))).limited).toBe(true);
+  });
+
+  it('forgetDisplay drops every live key', async () => {
+    await heartbeat(scope, { slideId: 's1', viewport: null }, new Date(t));
+    await checkin(scope, { hostname: 'pi' }, new Date(t));
+    await forgetDisplay(scope);
+    expect(await getPlayerLive(scope)).toBeNull();
+    expect(await getAgentLive(scope)).toBeNull();
   });
 
   it('reload flag is read once', async () => {
@@ -159,16 +188,8 @@ describe('live state helpers', () => {
     expect(await rateLimit('x', 2, 60)).toBe(true);
     expect(await rateLimit('x', 2, 60)).toBe(true);
     expect(await rateLimit('x', 2, 60)).toBe(false);
-    setLiveStore({
-      name: 'broken',
-      get: async () => { throw new Error('down'); },
-      set: async () => { throw new Error('down'); },
-      del: async () => { throw new Error('down'); },
-      hset: async () => { throw new Error('down'); },
-      hgetall: async () => { throw new Error('down'); },
-      incr: async () => { throw new Error('down'); },
-      hgetallMany: async () => { throw new Error('down'); },
-    });
+    const down = async () => { throw new Error('down'); };
+    setLiveStore({ name: 'broken', get: down, mget: down, set: down, del: down, getdel: down, hset: down, hgetall: down, hgetallMany: down, incr: down, beat: down, checkin: down });
     expect(await rateLimit('x', 2, 60)).toBe(true);
   });
 });
