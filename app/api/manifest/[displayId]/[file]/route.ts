@@ -12,7 +12,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * per version, then from the live store. Public, like the display page.
  */
 export async function GET(_req: Request, { params }: { params: Promise<{ displayId: string; file: string }> }) {
-  const { displayId, file } = await params;
+  const { displayId: rawId, file } = await params;
+  const displayId = rawId.toLowerCase();
   const version = file.endsWith('.json') ? file.slice(0, -5) : file;
   if (!isVersionString(version) || !UUID.test(displayId)) return new Response('Not found', { status: 404 });
   const text = await getManifestText(version);

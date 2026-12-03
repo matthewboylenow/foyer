@@ -6,7 +6,7 @@ import type { EligibleSlide } from '@/lib/db/queries';
 import { live } from '@/lib/live';
 import { QUIET_HEARTBEAT_SEC, parseQuietHours } from '@/lib/monitoring';
 import { isWithinSchedule } from '@/lib/publish';
-import { canonicalDoc, versionOf, type VersionDoc } from './pointer';
+import { canonicalDoc, versionOf, MANIFEST_SCHEMA, type VersionDoc } from './pointer';
 
 /**
  * A manifest is everything one display needs to play: the slides in
@@ -65,6 +65,10 @@ const MEDIA_OUT: Record<(typeof MEDIA_KEYS)[number], string> = {
 /** Build the manifest for a version document from Neon. Null when the
  *  snapshot or display no longer exists. */
 export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest | null> {
+  // A document hashed by an older builder must not be rebuilt by this one:
+  // the bytes would differ under the same URL. The player keeps its cache
+  // and the next heartbeat names a version this builder owns.
+  if (doc.schema !== MANIFEST_SCHEMA) return null;
   const [display, snap] = await Promise.all([
     db.query.displays.findFirst({ where: eq(displays.id, doc.displayId) }),
     db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.id, doc.snapshotId) }),
@@ -137,7 +141,8 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
     } as EligibleSlide;
   };
 
-  const quiet = parseQuietHours();
+  // From the document, not the environment: the spec is part of the version.
+  const quiet = parseQuietHours(doc.quiet);
   return {
     version: versionOf(doc),
     displayId: display.id,

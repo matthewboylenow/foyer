@@ -216,6 +216,7 @@ export async function repairPubRecord(tenantId: string): Promise<'ok' | 'rebuilt
   if (!snap || snap.tenantId !== tenantId) {
     const latest = await buildPubRecord(tenantId);
     if (latest) await setPubRecord(tenantId, latest);
+    else await live().set(pubKey(tenantId), NONE_SENTINEL, NONE_TTL_SEC);
     return 'rebuilt';
   }
   const neonSettings = s?.updatedAt ? new Date(s.updatedAt).toISOString() : '';
@@ -259,8 +260,10 @@ export async function rollbackPub(tenantId: string): Promise<PubRecord | null> {
   let fresh: PubRecord | null = null;
   for (; i < history.length && !fresh; i++) fresh = await buildPubRecord(tenantId, history[i].snapshotId);
   const remaining = history.slice(i);
+  // Pointer first, history second: a publish that lands during the history
+  // rewrite then sees the rolled-back pointer as "previous" and wins, rather
+  // than being overwritten by our SET.
+  if (fresh) await live().set(pubKey(tenantId), JSON.stringify(fresh));
   if (remaining.length !== history.length) await replaceHistory(tenantId, remaining);
-  if (!fresh) return null;
-  await live().set(pubKey(tenantId), JSON.stringify(fresh));
   return fresh;
 }

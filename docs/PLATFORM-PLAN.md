@@ -165,7 +165,6 @@ Keys (all prefixed by tenant):
 | `t:<tenantId>:pub:history` | list (10) | 1 year | previous pointers for rollback (consumed by rollback) |
 | `manifest:<version>`, `vdoc:<version>` | string | 30 d | built manifest and its version document; global keys, the version hashes tenant-owned ids and the builder checks snapshot.tenantId = display.tenantId |
 | `t:<tenantId>:boundaries` | zset | none | schedule boundary timestamps from the latest publish |
-| `manifest:<version>` | string (JSON) | 30 d | the built manifest |
 | `enroll:<code>` | hash | 15 min | one-time enrollment: displayId, deviceName, createdBy |
 | `rl:<route>:<id>` | counter | 60 s | rate limits |
 

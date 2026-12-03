@@ -40,7 +40,7 @@ export async function GET(
     const doc = versionDocFor(display, pub, new Date());
     const version = versionOf(doc);
     await rememberVersionDoc(doc);
-    const url = new URL(`/api/manifest/${displayId}/${version}.json`, req.url);
+    const url = new URL(`/api/manifest/${display.id}/${version}.json`, req.url);
     if (resolveOnly) {
       return Response.json({ version, url: url.pathname }, { headers: NO_STORE });
     }

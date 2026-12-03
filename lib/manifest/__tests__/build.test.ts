@@ -40,7 +40,7 @@ const slide = (over: Record<string, unknown>) => ({
 });
 
 const { buildManifestFromNeon, getManifestText, rememberVersionDoc } = await import('../build');
-const { versionOf } = await import('../pointer');
+const { versionOf, MANIFEST_SCHEMA, quietSpec } = await import('../pointer');
 
 describe('manifest builder', () => {
   beforeEach(() => {
@@ -59,7 +59,7 @@ describe('manifest builder', () => {
     };
   });
 
-  const doc = (over: Record<string, unknown> = {}) => ({ snapshotId: 'snap', displayId: DISPLAY, orientation: 'portrait' as const, active: true, settingsUpdatedAt: 's', boundary: 0, ...over });
+  const doc = (over: Record<string, unknown> = {}) => ({ snapshotId: 'snap', displayId: DISPLAY, orientation: 'portrait' as const, active: true, settingsUpdatedAt: 's', boundary: 0, schema: MANIFEST_SCHEMA, quiet: quietSpec(), ...over });
 
   it('filters by target, activity and schedule at the boundary; resolves media; lists upcoming', async () => {
     const m = await buildManifestFromNeon(doc());
@@ -106,6 +106,13 @@ describe('manifest builder', () => {
     expect(second).toBe(first);
     expect(neonCalls.length).toBe(neonAfterFirst);
     expect(await live().get(`manifest:${v}`)).toBe(first);
+  });
+
+  it('a document from another builder schema is refused; quiet hours come from the document', async () => {
+    expect(await buildManifestFromNeon(doc({ schema: MANIFEST_SCHEMA + 1 }))).toBeNull();
+    const m = await buildManifestFromNeon(doc({ quiet: '22-7' }));
+    expect(m!.quietHours).toMatchObject({ from: 22, to: 7 });
+    expect((await buildManifestFromNeon(doc({ quiet: '' })))!.quietHours).toBeNull();
   });
 
   it('a tampered version document is not served under a version it does not hash to', async () => {
