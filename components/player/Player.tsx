@@ -107,9 +107,11 @@ const FALLBACK_SLIDE: PlayerSlide = {
 
 interface PlayerProps {
   displayId: string;
+  /** Enrolled device's player key (from the kiosk URL); sent on heartbeats. */
+  playerKey?: string | null;
 }
 
-export function Player({ displayId }: PlayerProps) {
+export function Player({ displayId, playerKey = null }: PlayerProps) {
   const [orientation, setOrientation] = useState<SlideOrientation>('portrait');
   const [slides, setSlides] = useState<PlayerSlide[]>([]);
   const [pool, setPool] = useState<PlayerSlide[]>([]);
@@ -341,7 +343,7 @@ export function Player({ displayId }: PlayerProps) {
       try {
         const res = await fetch(`/api/display/${displayId}/heartbeat`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...(playerKey ? { 'X-Foyer-Player': playerKey } : {}) },
           body: JSON.stringify({
             slideId: currentSlideIdRef.current,
             viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 },
@@ -387,7 +389,7 @@ export function Player({ displayId }: PlayerProps) {
       cancelled = true;
       clearInterval(ping);
     };
-  }, [ready, displayId, refetch]);
+  }, [ready, displayId, refetch, playerKey]);
 
   const handleSlideDone = useCallback(() => {
     setCurrentIndex((prev) => {

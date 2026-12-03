@@ -3,7 +3,8 @@ import { displays, displayEvents } from '@/lib/db/schema';
 import type { AgentCommand, AgentInfo } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
 import { getDisplayCached, invalidateDisplayCache } from '@/lib/fleet';
-import { checkin } from '@/lib/live/state';
+import { checkin, takeLegacyEnrollCode } from '@/lib/live/state';
+import { sanitizeAgentInfo } from '@/lib/devices/vitals';
 import { isAgentCommand } from '@/lib/fleet';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -17,9 +18,10 @@ const NO_STORE = { 'Cache-Control': 'no-store' };
  * Body: AgentInfo (all fields optional).
  * Reply: { ok: true, command: 'reboot' | 'reload' | 'screenshot' | 'update' | null }
  *
- * Trust model today: the display UUID. Bearer tokens per device and the
- * full command state machine (ids, expiry, acks) are PR 2; this route
- * keeps the v1 agent working unchanged until then.
+ * Legacy route (trust model: the display UUID). Enrolled devices use
+ * /api/agent/* with a bearer token; this route stays for 30 days after
+ * the devices release so a v1 agent keeps working and can be handed an
+ * enrollment code.
  *
  * Vitals go to the live store, never to Neon, in one store command that
  * also hands out the queued command. Check-ins closer than twelve seconds
@@ -38,7 +40,7 @@ export async function POST(
   let info: AgentInfo = {};
   try {
     const body = (await req.json()) as Record<string, unknown>;
-    info = sanitize(body);
+    info = sanitizeAgentInfo(body);
   } catch {
     // Empty or malformed body — still counts as a check-in.
   }
@@ -73,6 +75,13 @@ export async function POST(
     command = command ?? (await handOverLegacyCommand(displayId));
   }
 
+  // Hand an enrollment code to a Pi still on this legacy route: the v2
+  // agent redeems it at /api/enroll and moves to the token routes. (A v1
+  // agent logs "unknown command" and carries on; "update" it first.)
+  if (!command) {
+    const code = await takeLegacyEnrollCode(scope);
+    if (code) return Response.json({ ok: true, command: 'enroll', code }, { headers: NO_STORE });
+  }
   return Response.json({ ok: true, command }, { headers: NO_STORE });
 }
 
@@ -89,38 +98,4 @@ async function handOverLegacyCommand(displayId: string): Promise<AgentCommand | 
     console.error('[agent] legacy command hand-over failed', err);
     return null;
   }
-}
-
-/** Keep only known keys, coerce types, and cap string lengths. */
-function sanitize(body: Record<string, unknown>): AgentInfo {
-  const str = (k: string, max = 120) =>
-    typeof body[k] === 'string' ? (body[k] as string).slice(0, max) : undefined;
-  const num = (k: string) => {
-    const v = body[k];
-    if (typeof v === 'number' && Number.isFinite(v)) return v;
-    if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
-    return undefined;
-  };
-  const bool = (k: string) => {
-    const v = body[k];
-    if (typeof v === 'boolean') return v;
-    if (v === 'true' || v === 1 || v === '1') return true;
-    if (v === 'false' || v === 0 || v === '0') return false;
-    return undefined;
-  };
-  const out: AgentInfo = {
-    agentVersion: str('agentVersion', 32),
-    hostname: str('hostname'),
-    ip: str('ip', 64),
-    model: str('model'),
-    os: str('os'),
-    uptimeSec: num('uptimeSec'),
-    cpuTempC: num('cpuTempC'),
-    memUsedPct: num('memUsedPct'),
-    diskUsedPct: num('diskUsedPct'),
-    chromiumRunning: bool('chromiumRunning'),
-    throttled: str('throttled', 32),
-  };
-  // Drop undefined keys so the hash stays tidy.
-  return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as AgentInfo;
 }

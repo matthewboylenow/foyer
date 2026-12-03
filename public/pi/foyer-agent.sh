@@ -1,27 +1,61 @@
 #!/usr/bin/env bash
 #
-# Foyer agent — runs every minute from a systemd timer (see install.sh).
+# Foyer agent v2 — runs every minute from a systemd timer (see install.sh).
 #
-# 1. Collects the Pi's vitals and POSTs them to
-#      $FOYER_URL/api/display/$FOYER_DISPLAY_ID/agent
-# 2. Carries out the one command the reply may contain:
-#      reboot      → systemctl reboot
-#      reload      → kill Chromium (the kiosk loop restarts it on the same URL)
-#      screenshot  → capture the screen and POST it to .../screenshot
-#      update      → re-download this script and the kiosk launcher
+# Two modes:
+#   enrolled  /etc/foyer/agent.token exists. Talks to /api/agent/* with a
+#             bearer token: vitals in, one command out, every step of the
+#             command acknowledged, software updates verified against a
+#             signed release manifest.
+#   legacy    no token yet. Talks to the old /api/display/<id>/agent route
+#             (display-id trust) and waits for an enrollment code, which the
+#             admin hands over from the Displays page. Updates are refused
+#             in legacy mode: nothing unsigned is ever installed by v2.
 #
-# Needs: curl, jq. Optional: grim (Wayland screenshots), scrot (X11).
-# Config comes from /etc/foyer/foyer.env (EnvironmentFile in the unit).
+# Files:
+#   /etc/foyer/foyer.env      FOYER_URL, FOYER_DISPLAY_ID, FOYER_DEVICE_ID, FOYER_USER, FOYER_CHROMIUM
+#   /etc/foyer/local.env      device settings that survive updates (FOYER_ROTATE, …)
+#   /etc/foyer/agent.token    agent credential (0600, root)
+#   /etc/foyer/player.key     player credential (0600, root; read by the kiosk launcher)
+#   /etc/foyer/release.pub    Ed25519 public key that signs releases
+#   /var/lib/foyer/journal    command journal: "<epoch> <id> <type> <state>" per line
+#
+# Needs: curl, jq. Optional: grim (Wayland screenshots), scrot (X11),
+# wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="1.0.0"
+AGENT_VERSION="2.0.0"
 
+ETC=/etc/foyer
+VAR=/var/lib/foyer
+JOURNAL="$VAR/journal"
+mkdir -p "$VAR"
+
+# shellcheck disable=SC1091
+[[ -f "$ETC/foyer.env" ]] && source "$ETC/foyer.env"
+# shellcheck disable=SC1091
+[[ -f "$ETC/local.env" ]] && source "$ETC/local.env"
 : "${FOYER_URL:?FOYER_URL is not set}"
 : "${FOYER_DISPLAY_ID:?FOYER_DISPLAY_ID is not set}"
 FOYER_USER="${FOYER_USER:-pi}"
-BASE="$FOYER_URL/api/display/$FOYER_DISPLAY_ID"
+FOYER_ROTATE="${FOYER_ROTATE:-0}"
 
 log() { echo "$(date -Is) $*"; }
+now_ms() { date +%s%3N; }
+
+TOKEN=""
+[[ -s "$ETC/agent.token" ]] && TOKEN="$(tr -d '[:space:]' < "$ETC/agent.token")"
+enrolled() { [[ -n "$TOKEN" ]]; }
+
+api() {
+  # api METHOD PATH [curl args…]  — adds the bearer header when enrolled.
+  local method="$1" path="$2"; shift 2
+  if enrolled; then
+    curl -fsS --max-time 20 -X "$method" "$FOYER_URL$path" -H "Authorization: Bearer $TOKEN" "$@"
+  else
+    curl -fsS --max-time 20 -X "$method" "$FOYER_URL$path" "$@"
+  fi
+}
 
 # ── Vitals ───────────────────────────────────────────────────────────────────
 hostname_v="$(hostname 2>/dev/null || echo unknown)"
@@ -30,44 +64,127 @@ model_v="$(tr -d '\0' 2>/dev/null < /proc/device-tree/model || echo '')"
 os_v="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}")"
 uptime_v="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)"
 temp_raw="$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo '')"
-temp_v=""
-[[ -n "$temp_raw" ]] && temp_v="$(awk -v t="$temp_raw" 'BEGIN{printf "%.1f", t/1000}')"
+temp_v=""; [[ -n "$temp_raw" ]] && temp_v="$(awk -v t="$temp_raw" 'BEGIN{printf "%.1f", t/1000}')"
 mem_v="$(free 2>/dev/null | awk '/^Mem:/{printf "%.0f", ($3/$2)*100}')"
 disk_v="$(df -P / 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $5}')"
 throttled_v="$(vcgencmd get_throttled 2>/dev/null | sed 's/throttled=//' || echo '')"
 if pgrep -f -- '--kiosk' >/dev/null 2>&1; then chromium_v=true; else chromium_v=false; fi
+chromium_ver="$("${FOYER_CHROMIUM:-chromium}" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 || true)"
+
+# Network: which interface carries the default route, and how it is doing.
+iface="$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')"
+link_v="other"; ssid_v=""; signal_v=""
+if [[ -n "$iface" ]]; then
+  if [[ -d "/sys/class/net/$iface/wireless" ]]; then
+    link_v="wifi"
+    ssid_v="$(iw dev "$iface" link 2>/dev/null | awk -F': ' '/SSID/{print $2; exit}')"
+    signal_v="$(iw dev "$iface" link 2>/dev/null | awk '/signal:/{print $2; exit}')"
+  else
+    link_v="ethernet"
+  fi
+fi
+gateway="$(ip route show default 2>/dev/null | awk '/default/{print $3; exit}')"
+gateway_ms=""; loss_v=""
+if [[ -n "$gateway" ]]; then
+  pg="$(ping -c 5 -i 0.2 -W 1 "$gateway" 2>/dev/null | tail -2)"
+  loss_v="$(echo "$pg" | grep -oE '[0-9]+% packet loss' | grep -oE '^[0-9]+')"
+  gateway_ms="$(echo "$pg" | awk -F'/' '/rtt|round-trip/{print $5}')"
+fi
+foyer_host="$(echo "$FOYER_URL" | sed -E 's#^https?://##; s#/.*##')"
+foyer_ms="$(ping -c 3 -i 0.2 -W 2 "$foyer_host" 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')"
+tailscale_ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+resolution_v=""
+if command -v wlr-randr >/dev/null; then
+  user_uid="$(id -u "$FOYER_USER" 2>/dev/null || echo 1000)"
+  rd="/run/user/$user_uid"; ws="$(ls "$rd" 2>/dev/null | grep -m1 '^wayland-[0-9]*$' || true)"
+  [[ -n "$ws" ]] && resolution_v="$(sudo -u "$FOYER_USER" env XDG_RUNTIME_DIR="$rd" WAYLAND_DISPLAY="$ws" wlr-randr 2>/dev/null | awk '/current/{print $1; exit}')"
+fi
 
 payload="$(jq -n \
-  --arg agentVersion "$AGENT_VERSION" \
-  --arg hostname "$hostname_v" \
-  --arg ip "$ip_v" \
-  --arg model "$model_v" \
-  --arg os "$os_v" \
-  --arg uptimeSec "$uptime_v" \
-  --arg cpuTempC "$temp_v" \
-  --arg memUsedPct "$mem_v" \
-  --arg diskUsedPct "$disk_v" \
-  --arg throttled "$throttled_v" \
-  --argjson chromiumRunning "$chromium_v" \
+  --arg agentVersion "$AGENT_VERSION" --arg hostname "$hostname_v" --arg ip "$ip_v" \
+  --arg model "$model_v" --arg os "$os_v" --arg uptimeSec "$uptime_v" --arg cpuTempC "$temp_v" \
+  --arg memUsedPct "$mem_v" --arg diskUsedPct "$disk_v" --arg throttled "$throttled_v" \
+  --argjson chromiumRunning "$chromium_v" --arg chromiumVersion "$chromium_ver" \
+  --arg linkType "$link_v" --arg ssid "$ssid_v" --arg signalDbm "$signal_v" \
+  --arg tailscaleIp "$tailscale_ip" --arg rotation "$FOYER_ROTATE" --arg resolution "$resolution_v" \
+  --arg gatewayMs "$gateway_ms" --arg foyerMs "$foyer_ms" --arg lossPct "$loss_v" \
   '{agentVersion:$agentVersion, hostname:$hostname, ip:$ip, model:$model, os:$os,
     uptimeSec:($uptimeSec|tonumber? // 0), cpuTempC:($cpuTempC|tonumber? // null),
     memUsedPct:($memUsedPct|tonumber? // null), diskUsedPct:($diskUsedPct|tonumber? // null),
-    throttled:$throttled, chromiumRunning:$chromiumRunning}')"
+    throttled:$throttled, chromiumRunning:$chromiumRunning, chromiumVersion:$chromiumVersion,
+    linkType:$linkType, ssid:$ssid, signalDbm:($signalDbm|tonumber? // null),
+    tailscaleIp:$tailscaleIp, rotation:($rotation|tonumber? // null), resolution:$resolution,
+    gatewayMs:($gatewayMs|tonumber? // null), foyerMs:($foyerMs|tonumber? // null),
+    lossPct:($lossPct|tonumber? // null)}')"
+
+# ── Journal and acks ─────────────────────────────────────────────────────────
+journal() { echo "$(date +%s) $1 $2 $3" >> "$JOURNAL"; tail -n 400 "$JOURNAL" > "$JOURNAL.tmp" 2>/dev/null && mv "$JOURNAL.tmp" "$JOURNAL"; }
+last_state() { awk -v id="$1" '$2==id{s=$4} END{print s}' "$JOURNAL" 2>/dev/null; }
+ack() {
+  # ack ID STATE [RESULT]
+  enrolled || return 0
+  local body
+  body="$(jq -n --arg id "$1" --arg state "$2" --arg result "${3:-}" '{id:$id, state:$state} + (if $result != "" then {result:$result} else {} end)')"
+  api POST /api/agent/ack -H 'Content-Type: application/json' --data "$body" >/dev/null 2>&1 || log "ack $2 for $1 failed"
+}
+
+# A reboot or update cuts the connection before "done" can be sent. On the
+# first run after a boot, settle journal entries left in "running".
+reconcile() {
+  enrolled || return 0
+  [[ -f "$JOURNAL" ]] || return 0
+  local boot_epoch; boot_epoch=$(( $(date +%s) - uptime_v ))
+  awk '{print $2}' "$JOURNAL" | sort -u | while read -r id; do
+    [[ -z "$id" ]] && continue
+    [[ "$(last_state "$id")" == "running" ]] || continue
+    local ts type; ts="$(awk -v id="$id" '$2==id && $4=="running"{t=$1} END{print t}' "$JOURNAL")"
+    type="$(awk -v id="$id" '$2==id{t=$3} END{print t}' "$JOURNAL")"
+    if [[ "$type" == "reboot" || "$type" == "update" ]] && [[ "$boot_epoch" -gt "$ts" ]]; then
+      journal "$id" "$type" done; ack "$id" done "completed; rebooted at $(date -d @"$boot_epoch" -Is 2>/dev/null || echo "$boot_epoch")"
+    elif [[ $(( $(date +%s) - ts )) -gt 1800 ]]; then
+      journal "$id" "$type" failed; ack "$id" failed "no result after restart"
+    fi
+  done
+}
+reconcile
 
 # ── Check in ─────────────────────────────────────────────────────────────────
-reply="$(curl -fsS --max-time 20 -X POST "$BASE/agent" \
-  -H 'Content-Type: application/json' --data "$payload" 2>/dev/null)" || {
-  log "check-in failed (network or server)"; exit 1
-}
-command_v="$(echo "$reply" | jq -r '.command // empty' 2>/dev/null || true)"
-[[ -z "$command_v" ]] && exit 0
-log "command: $command_v"
+if enrolled; then
+  reply="$(api POST /api/agent/checkin -H 'Content-Type: application/json' --data "$payload" 2>/dev/null)" || {
+    log "check-in failed (network, server, or token refused)"; exit 1
+  }
+  cmd_id="$(echo "$reply" | jq -r '.command.id // empty' 2>/dev/null || true)"
+  cmd_type="$(echo "$reply" | jq -r '.command.type // empty' 2>/dev/null || true)"
+  cmd_args="$(echo "$reply" | jq -c '.command.args // {}' 2>/dev/null || echo '{}')"
+else
+  reply="$(api POST "/api/display/$FOYER_DISPLAY_ID/agent" -H 'Content-Type: application/json' --data "$payload" 2>/dev/null)" || {
+    log "check-in failed (network or server)"; exit 1
+  }
+  cmd_id=""
+  cmd_type="$(echo "$reply" | jq -r '.command // empty' 2>/dev/null || true)"
+  cmd_args="$(echo "$reply" | jq -c '{code: (.code // empty)}' 2>/dev/null || echo '{}')"
+fi
+[[ -z "$cmd_type" ]] && exit 0
 
-# Wayland socket of the kiosk user's session — needed by grim and for
-# finding Chromium's environment.
+# Dedupe: a command id already past "received" is never run twice.
+if [[ -n "$cmd_id" ]]; then
+  case "$(last_state "$cmd_id")" in
+    received|running|done|failed) log "command $cmd_id already handled ($(last_state "$cmd_id"))"; ack "$cmd_id" done "already handled"; exit 0 ;;
+  esac
+  journal "$cmd_id" "$cmd_type" received; ack "$cmd_id" received
+fi
+log "command: $cmd_type ${cmd_id:+($cmd_id)}"
+
 user_uid="$(id -u "$FOYER_USER" 2>/dev/null || echo 1000)"
 runtime_dir="/run/user/$user_uid"
 wayland_sock="$(ls "$runtime_dir" 2>/dev/null | grep -m1 '^wayland-[0-9]*$' || true)"
+
+finish() {
+  # finish STATE [RESULT]
+  [[ -n "$cmd_id" ]] && { journal "$cmd_id" "$cmd_type" "$1"; ack "$cmd_id" "$1" "${2:-}"; }
+  log "$cmd_type: $1 ${2:-}"
+}
+start() { [[ -n "$cmd_id" ]] && { journal "$cmd_id" "$cmd_type" running; ack "$cmd_id" running; }; }
 
 take_screenshot() {
   local out="/tmp/foyer-screenshot.jpg"
@@ -80,33 +197,96 @@ take_screenshot() {
     sudo -u "$FOYER_USER" env DISPLAY=:0 XAUTHORITY="$(getent passwd "$FOYER_USER" | cut -d: -f6)/.Xauthority" \
       scrot -q 70 -o "$out" 2>/dev/null || true
   fi
-  if [[ -s "$out" ]]; then
-    curl -fsS --max-time 30 -X POST "$BASE/screenshot" \
-      -H 'Content-Type: image/jpeg' --data-binary "@$out" >/dev/null \
-      && log "screenshot uploaded" || log "screenshot upload failed"
-  else
-    log "screenshot capture failed (no grim/scrot output)"
+  [[ -s "$out" ]] || { finish failed "capture produced no image (grim/scrot)"; return; }
+  local path="/api/display/$FOYER_DISPLAY_ID/screenshot"; enrolled && path="/api/agent/screenshot"
+  if api POST "$path" -H 'Content-Type: image/jpeg' --data-binary "@$out" >/dev/null; then finish done "uploaded"; else finish failed "upload failed"; fi
+}
+
+apply_rotation() {
+  local deg="$1"
+  if [[ -n "$wayland_sock" ]] && command -v wlr-randr >/dev/null; then
+    local out; out="$(sudo -u "$FOYER_USER" env XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_sock" wlr-randr 2>/dev/null | awk '/^[A-Za-z]/{print $1; exit}')"
+    [[ -n "$out" ]] && sudo -u "$FOYER_USER" env XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_sock" wlr-randr --output "$out" --transform "$deg" >/dev/null 2>&1
   fi
 }
 
-case "$command_v" in
+set_local() {
+  # set_local KEY VALUE — upsert into local.env (settings that survive updates).
+  touch "$ETC/local.env"
+  if grep -q "^$1=" "$ETC/local.env"; then sed -i "s|^$1=.*|$1=$2|" "$ETC/local.env"; else echo "$1=$2" >> "$ETC/local.env"; fi
+}
+
+do_enroll() {
+  local code="$1"
+  [[ -z "$code" ]] && { finish failed "no code"; return; }
+  local body resp
+  body="$(jq -n --arg code "$code" --arg hostname "$hostname_v" --arg model "$model_v" --arg agentVersion "$AGENT_VERSION" '{code:$code, hostname:$hostname, model:$model, agentVersion:$agentVersion}')"
+  resp="$(curl -fsS --max-time 20 -X POST "$FOYER_URL/api/enroll" -H 'Content-Type: application/json' --data "$body" 2>/dev/null)" || { finish failed "enrollment refused (code unknown, used or expired)"; return; }
+  local dev tok key pub
+  dev="$(echo "$resp" | jq -r '.deviceId // empty')"; tok="$(echo "$resp" | jq -r '.agentToken // empty')"
+  key="$(echo "$resp" | jq -r '.playerKey // empty')"; pub="$(echo "$resp" | jq -r '.releasePublicKey // empty')"
+  [[ -z "$dev" || -z "$tok" || -z "$key" ]] && { finish failed "enrollment reply incomplete"; return; }
+  umask 077
+  printf '%s\n' "$tok" > "$ETC/agent.token"; printf '%s\n' "$key" > "$ETC/player.key"
+  umask 022
+  [[ -n "$pub" ]] && printf '%s' "$pub" > "$ETC/release.pub"
+  if grep -q '^FOYER_DEVICE_ID=' "$ETC/foyer.env"; then sed -i "s|^FOYER_DEVICE_ID=.*|FOYER_DEVICE_ID=$dev|" "$ETC/foyer.env"; else echo "FOYER_DEVICE_ID=$dev" >> "$ETC/foyer.env"; fi
+  log "enrolled as device $dev; restarting the player on its keyed URL"
+  pkill -f -- '--kiosk' || true
+  finish done "enrolled"
+}
+
+do_update() {
+  enrolled || { finish failed "updates need enrollment (signed releases only)"; return; }
+  [[ -s "$ETC/release.pub" ]] || { finish failed "no release public key on this device; re-enrol"; return; }
+  command -v openssl >/dev/null || { finish failed "openssl missing"; return; }
+  local tmp; tmp="$(mktemp -d)"
+  local rel; rel="$(curl -fsS --max-time 30 "$FOYER_URL/api/pi/release" 2>/dev/null)" || { finish failed "release manifest unavailable"; rm -rf "$tmp"; return; }
+  echo "$rel" | jq -r '.manifest' | tr -d '\n' > "$tmp/release.json"
+  echo "$rel" | jq -r '.signature' | base64 -d > "$tmp/release.sig" 2>/dev/null
+  if ! openssl pkeyutl -verify -pubin -inkey "$ETC/release.pub" -rawin -in "$tmp/release.json" -sigfile "$tmp/release.sig" >/dev/null 2>&1; then
+    finish failed "release signature did not verify"; rm -rf "$tmp"; return
+  fi
+  local want have; want="$(echo "$cmd_args" | jq -r '.version // empty')"; have="$(jq -r '.version' "$tmp/release.json")"
+  if [[ -n "$want" && "$want" != "$have" ]]; then finish failed "server offers $have, command asked for $want"; rm -rf "$tmp"; return; fi
+  if [[ "$have" == "$AGENT_VERSION" && -z "$want" ]]; then finish done "already on $have"; rm -rf "$tmp"; return; fi
+  start
+  local ok=1
+  while IFS=$'\t' read -r fpath fsha; do
+    local name; name="$(basename "$fpath")"
+    curl -fsSL --max-time 60 "$FOYER_URL$fpath" -o "$tmp/$name" || { ok=0; break; }
+    local got; got="$(sha256sum "$tmp/$name" | awk '{print $1}')"
+    [[ "$got" == "$fsha" ]] || { log "hash mismatch for $fpath"; ok=0; break; }
+  done < <(jq -r '.files[] | "\(.path)\t\(.sha256)"' "$tmp/release.json")
+  [[ $ok -eq 1 ]] || { finish failed "download or hash check failed"; rm -rf "$tmp"; return; }
+  # Install atomically (new inode: safe while this script is running).
+  chmod 0755 "$tmp/foyer-agent.sh" "$tmp/install.sh"
+  mv -f "$tmp/foyer-agent.sh" /usr/local/bin/foyer-agent.sh
+  mv -f "$tmp/install.sh" /usr/local/bin/foyer-install.sh
+  # Refresh the kiosk launcher and units from the new installer; it reads
+  # foyer.env and never rewrites identity, tokens or local.env.
+  bash /usr/local/bin/foyer-install.sh --agent-only >/tmp/foyer-update.log 2>&1 || log "installer refresh reported a problem (see /tmp/foyer-update.log)"
+  rm -rf "$tmp"
+  finish done "updated to $have"
+}
+
+case "$cmd_type" in
   reboot)
-    log "rebooting"; sleep 1; systemctl reboot ;;
+    start; log "rebooting"; sleep 1; systemctl reboot ;;
   reload)
-    pkill -f -- '--kiosk' && log "chromium killed; kiosk loop will restart it" \
-      || log "no chromium process found" ;;
+    start
+    if pkill -f -- '--kiosk'; then finish done "chromium restarted"; else finish failed "no chromium process found"; fi ;;
   screenshot)
-    take_screenshot ;;
+    start; take_screenshot ;;
+  rotate)
+    deg="$(echo "$cmd_args" | jq -r '.degrees // empty')"
+    case "$deg" in 0|90|180|270) start; set_local FOYER_ROTATE "$deg"; apply_rotation "$deg"; finish done "rotation $deg" ;; *) finish failed "bad degrees '$deg'" ;; esac ;;
   update)
-    tmp="$(mktemp)"
-    if curl -fsSL "$FOYER_URL/pi/foyer-agent.sh" -o "$tmp"; then
-      install -m 0755 "$tmp" /usr/local/bin/foyer-agent.sh && log "agent updated"
-    fi
-    rm -f "$tmp"
-    curl -fsSL "$FOYER_URL/pi/install.sh" | bash -s -- --agent-only \
-      --url "$FOYER_URL" --display "$FOYER_DISPLAY_ID" --user "$FOYER_USER" >/dev/null 2>&1 \
-      && log "installer re-run ok" || log "installer re-run failed" ;;
+    do_update ;;
+  enroll)
+    enrolled && { finish done "already enrolled"; exit 0; }
+    do_enroll "$(echo "$cmd_args" | jq -r '.code // empty')" ;;
   *)
-    log "unknown command '$command_v'" ;;
+    finish failed "unknown command '$cmd_type'" ;;
 esac
 exit 0

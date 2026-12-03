@@ -1,12 +1,14 @@
 import { eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { displays, slides, media, settings, type SlideWithContent } from '@/lib/db/schema';
+import { devices, displays, slides, media, settings, type SlideWithContent } from '@/lib/db/schema';
+import type { DeviceConfig, DeviceKind } from '@/lib/db/schema';
 import type { AgentInfo, DisplayEvent, DisplayViewport } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 import { getOutages, getPlayerErrorStats, getRecentEvents, noteOfflineIfSilent } from '@/lib/fleet';
 import { liveDegraded } from '@/lib/live';
-import { cached, getAgentLiveMany, getLoads, getPlayerLiveMany, peekAgentCommand } from '@/lib/live/state';
+import { cached, getAgentLiveMany, getDeviceLiveMany, getLoads, getPlayerLiveMany, peekAgentCommand } from '@/lib/live/state';
+import { listDeviceCommands, type DeviceCommand } from '@/lib/devices/commands';
 import {
   agentStatus,
   historyStrip,
@@ -56,6 +58,23 @@ export interface DisplayStatusPayload {
   viewport: DisplayViewport | null;
   /** True while Redis is unreachable and live state is served from Neon. */
   degraded: boolean;
+  /** Enrolled devices on this display (agent v2), with their own liveness and command timeline. */
+  devices: DeviceStatus[];
+}
+
+export interface DeviceStatus {
+  id: string;
+  name: string;
+  kind: DeviceKind;
+  hostname: string | null;
+  agentVersion: string | null;
+  keyVersion: number;
+  enrolledAt: string;
+  config: DeviceConfig;
+  status: 'online' | 'offline' | 'none';
+  lastSeenAt: string | null;
+  info: AgentInfo | null;
+  commands: DeviceCommand[];
 }
 
 interface History {
@@ -98,6 +117,36 @@ export async function GET() {
   ]);
   // Lazy outage detection (idempotent; the cron does the same).
   const rows = await Promise.all(rawRows.map((d, i) => noteOfflineIfSilent(d, lives[i]?.lastBeat ?? null, nowDate)));
+
+  // Enrolled devices: rows from Neon (admin path), liveness and command
+  // timelines from the store.
+  const deviceRows = await db.query.devices.findMany({ where: eq(devices.tenantId, tenant.id) });
+  const deviceScopes = deviceRows.map((dv) => ({ tenantId: tenant.id, deviceId: dv.id, displayId: dv.displayId }));
+  const [deviceLives, deviceCommands] = await Promise.all([
+    getDeviceLiveMany(deviceScopes),
+    Promise.all(deviceScopes.map((sc) => listDeviceCommands(sc, nowDate))),
+  ]);
+  const devicesByDisplay = new Map<string, DeviceStatus[]>();
+  deviceRows.forEach((dv, i) => {
+    const lv = deviceLives[i];
+    const entry: DeviceStatus = {
+      id: dv.id,
+      name: dv.name,
+      kind: dv.kind,
+      hostname: dv.hostname,
+      agentVersion: dv.agentVersion ?? lv?.info.agentVersion ?? null,
+      keyVersion: dv.keyVersion,
+      enrolledAt: new Date(dv.enrolledAt).toISOString(),
+      config: dv.config,
+      status: agentStatus(lv?.lastSeen ?? null, now),
+      lastSeenAt: lv?.lastSeen ? lv.lastSeen.toISOString() : null,
+      info: lv?.info ?? null,
+      commands: deviceCommands[i].slice(0, 8),
+    };
+    const list = devicesByDisplay.get(dv.displayId) ?? [];
+    list.push(entry);
+    devicesByDisplay.set(dv.displayId, list);
+  });
 
   // Pull the set of current slides referenced by these displays in one query.
   const slideIds = lives
@@ -205,7 +254,18 @@ export async function GET() {
     // Last seen: the live beat if we have one, else what Neon kept at the
     // moment the outage opened.
     const lastBeat = liveState?.lastBeat ?? (d.lastHeartbeatAt ? new Date(d.lastHeartbeatAt) : null);
-    const agentSeen = agent?.lastSeen ?? (d.agentLastSeenAt ? new Date(d.agentLastSeenAt) : null);
+    // The display's "agent" block is whichever agent spoke most recently:
+    // the legacy display-level check-in or an enrolled device's.
+    const displayDevices = devicesByDisplay.get(d.id) ?? [];
+    const newestDevice = displayDevices
+      .filter((dv) => dv.lastSeenAt)
+      .sort((a, b) => (b.lastSeenAt! > a.lastSeenAt! ? 1 : -1))[0];
+    const legacySeen = agent?.lastSeen ?? (d.agentLastSeenAt ? new Date(d.agentLastSeenAt) : null);
+    const deviceSeen = newestDevice?.lastSeenAt ? new Date(newestDevice.lastSeenAt) : null;
+    const useDevice = !!deviceSeen && (!legacySeen || deviceSeen > legacySeen);
+    const agentSeen = useDevice ? deviceSeen : legacySeen;
+    const agentInfo = useDevice ? newestDevice!.info : agent?.info ?? (d.agentInfo as AgentInfo | null) ?? null;
+    const latestDeviceCommand = displayDevices.flatMap((dv) => dv.commands).find((c) => !['done', 'failed', 'expired', 'superseded'].includes(c.state));
 
     return {
       id: d.id,
@@ -213,7 +273,7 @@ export async function GET() {
       location: d.location,
       active: d.active,
       orientation,
-      hardware: (d.hardware === 'pi' || d.hardware === 'optisigns' ? d.hardware : 'browser'),
+      hardware: (d.hardware === 'pi' || d.hardware === 'optisigns' ? d.hardware : displayDevices.some((dv) => dv.kind === 'pi') ? 'pi' : 'browser'),
       status: playerStatus(lastBeat, now),
       lastHeartbeatAt: iso(lastBeat),
       offlineSince: iso(d.offlineSince),
@@ -226,10 +286,10 @@ export async function GET() {
       agent: {
         status: agentStatus(agentSeen, now),
         lastSeenAt: iso(agentSeen),
-        info: agent?.info ?? (d.agentInfo as AgentInfo | null) ?? null,
+        info: agentInfo,
       },
-      pendingCommand: commands[i]?.command ?? null,
-      pendingCommandAt: commands[i]?.at ?? null,
+      pendingCommand: commands[i]?.command ?? latestDeviceCommand?.type ?? null,
+      pendingCommandAt: commands[i]?.at ?? latestDeviceCommand?.issuedAt ?? null,
       screenshotUrl: d.screenshotUrl ?? null,
       screenshotAt: iso(d.screenshotAt),
       uptime: {
@@ -243,6 +303,7 @@ export async function GET() {
       events: h.events,
       viewport: liveState?.viewport ?? d.viewport ?? null,
       degraded: liveDegraded(),
+      devices: displayDevices,
     };
   });
 

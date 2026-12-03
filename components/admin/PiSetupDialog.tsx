@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Copy, Check } from 'lucide-react';
 import {
   Dialog,
@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/button';
 
 interface PiSetupDialogProps {
   open: boolean;
@@ -35,19 +36,55 @@ function slugify(s: string): string {
 export function PiSetupDialog({ open, onOpenChange, display, baseUrl }: PiSetupDialogProps) {
   const [rotate, setRotate] = useState(display.orientation === 'landscape' ? '0' : '90');
   const [hostname, setHostname] = useState(`foyer-${slugify(display.name) || 'screen'}`);
+  const [tailscale, setTailscale] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [code, setCode] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [minting, setMinting] = useState(false);
+
+  // A fresh one-time code each time the dialog opens; it is useless after
+  // one use or fifteen minutes, so showing it here is safe.
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setMinting(true);
+    fetch(`/api/displays/${display.id}/enroll-code`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { code: string; expiresAt: string } | null) => {
+        if (!cancelled) setCode(j);
+      })
+      .catch(() => {
+        if (!cancelled) setCode(null);
+      })
+      .finally(() => {
+        if (!cancelled) setMinting(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, display.id]);
 
   const command = useMemo(() => {
     const parts = [
       `curl -fsSL ${baseUrl}/pi/install.sh | sudo bash -s --`,
       `--url ${baseUrl}`,
-      `--display ${display.id}`,
+      `--enroll ${code?.code ?? 'XXXX-XXXX'}`,
       `--rotate ${rotate}`,
     ];
     if (hostname.trim()) parts.push(`--hostname ${slugify(hostname)}`);
+    if (tailscale) parts.push('--tailscale');
     parts.push('--reboot');
     return parts.join(' \\\n  ');
-  }, [baseUrl, display.id, rotate, hostname]);
+  }, [baseUrl, code, rotate, hostname, tailscale]);
+
+  async function newCode() {
+    setMinting(true);
+    try {
+      const r = await fetch(`/api/displays/${display.id}/enroll-code`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
+      setCode(r.ok ? await r.json() : null);
+    } finally {
+      setMinting(false);
+    }
+  }
 
   function copy() {
     navigator.clipboard.writeText(command.replace(/ \\\n\s+/g, ' ')).then(() => {
@@ -81,9 +118,11 @@ export function PiSetupDialog({ open, onOpenChange, display, baseUrl }: PiSetupD
             Open a terminal on the Pi, or SSH in from your laptop.
           </li>
           <li>
-            <span className="font-medium text-navy">Paste this command.</span> It installs
+            <span className="font-medium text-navy">Paste this command.</span> It enrols the
+            Pi with the one-time code below (good for fifteen minutes, one use), installs
             Chromium in kiosk mode, rotates the screen, turns off blanking, installs the
-            agent, and reboots.
+            agent, and reboots. With Tailscale ticked it asks for a single-use auth key at
+            the terminal (hidden input; mint one for <code className="font-mono">tag:foyer-signage</code>).
             <div className="mt-2 grid grid-cols-2 gap-3">
               <div className="space-y-1">
                 <Label className="text-xs">Screen rotation</Label>
@@ -102,6 +141,23 @@ export function PiSetupDialog({ open, onOpenChange, display, baseUrl }: PiSetupD
                 <Label className="text-xs">Pi hostname</Label>
                 <Input value={hostname} onChange={(e) => setHostname(e.target.value)} />
               </div>
+              <label className="flex items-center gap-2 text-xs text-navy/70 col-span-2">
+                <input type="checkbox" checked={tailscale} onChange={(e) => setTailscale(e.target.checked)} />
+                Join Tailscale (asks for a single-use key on the Pi)
+              </label>
+              <div className="col-span-2 flex items-center gap-3 text-xs text-navy/60">
+                {code ? (
+                  <span>
+                    Code <code className="font-mono text-navy">{code.code}</code> expires{' '}
+                    {new Date(code.expiresAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}
+                  </span>
+                ) : (
+                  <span>{minting ? 'Minting a code…' : 'Could not mint a code'}</span>
+                )}
+                <Button type="button" variant="outline" size="sm" onClick={newCode} disabled={minting}>
+                  New code
+                </Button>
+              </div>
             </div>
             <div className="relative mt-3">
               <pre className="bg-navy-900 text-cream/90 text-xs rounded-lg p-3 pr-12 overflow-x-auto whitespace-pre font-mono leading-relaxed">
@@ -119,9 +175,10 @@ export function PiSetupDialog({ open, onOpenChange, display, baseUrl }: PiSetupD
           </li>
           <li>
             <span className="font-medium text-navy">Wait for the reboot.</span> Within a
-            minute this card shows a Raspberry Pi badge, the Pi&apos;s temperature and IP,
-            and the Reboot and Screenshot buttons light up. If the picture is rotated the
-            wrong way, re-run the command with the other rotation.
+            minute this card lists the Pi as a device with its temperature, network and
+            Tailscale address, and the Reboot and Screenshot buttons light up. If the
+            picture is rotated the wrong way, use Rotate on the device; the setting is
+            kept in <code className="font-mono">/etc/foyer/local.env</code> and survives updates.
           </li>
         </ol>
 

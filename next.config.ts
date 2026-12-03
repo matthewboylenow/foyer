@@ -4,6 +4,10 @@ const config: NextConfig = {
   experimental: {
     typedRoutes: true,
   },
+  // The release manifest route hashes the Pi scripts at request time.
+  outputFileTracingIncludes: {
+    '/api/pi/release': ['./public/pi/**'],
+  },
   images: {
     remotePatterns: [
       { protocol: 'https', hostname: '*.public.blob.vercel-storage.com' },

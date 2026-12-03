@@ -28,14 +28,26 @@ const k = {
   lastLoad: (s: Scope) => `t:${s.tenantId}:d:${s.id}:lastload`,
   errs: (s: Scope, bucket: string) => `t:${s.tenantId}:d:${s.id}:errs:${bucket}`,
   offline: (s: Scope) => `t:${s.tenantId}:d:${s.id}:offline`,
+  legacyEnroll: (s: Scope) => `t:${s.tenantId}:d:${s.id}:enroll`,
   cache: (tenantId: string, name: string) => `t:${tenantId}:c:${name}`,
+  devAgent: (d: DeviceScope) => `t:${d.tenantId}:dev:${d.deviceId}:agent`,
+  devCmdLegacy: (d: DeviceScope) => `t:${d.tenantId}:dev:${d.deviceId}:cmdslot`,
 };
+
+/** Scope for per-device keys (enrolled devices). */
+export interface DeviceScope {
+  tenantId: string;
+  deviceId: string;
+  displayId: string;
+}
 
 export interface PlayerLive {
   lastBeat: Date;
   slideId: string | null;
   slideSince: Date | null;
   viewport: DisplayViewport | null;
+  /** Enrolled device that sent the last beat (player key), if any. */
+  deviceId: string | null;
 }
 
 function num(v: string | null | undefined): number | null {
@@ -60,6 +72,7 @@ function parseLive(h: Record<string, string> | null): PlayerLive | null {
     slideId: h.slideId || null,
     slideSince: since === null ? null : new Date(since),
     viewport,
+    deviceId: h.deviceId || null,
   };
 }
 
@@ -97,7 +110,7 @@ export const MIN_BEAT_INTERVAL_MS = 12_000;
  */
 export async function heartbeat(
   scope: Scope,
-  beat: { slideId: string | null; viewport: DisplayViewport | null },
+  beat: { slideId: string | null; viewport: DisplayViewport | null; deviceId?: string | null },
   display: { orientation: string; active: boolean },
   now = new Date(),
 ): Promise<HeartbeatResult> {
@@ -108,6 +121,7 @@ export async function heartbeat(
     now: now.getTime(),
     slideId: beat.slideId,
     viewport: beat.viewport ? JSON.stringify(beat.viewport) : null,
+    deviceId: beat.deviceId ?? null,
     minIntervalMs: MIN_BEAT_INTERVAL_MS,
     ttlSec: DAY,
   });
@@ -280,6 +294,56 @@ export async function getLoads(scope: Scope, now = new Date()): Promise<LoadStat
     lastAt: at === null ? null : new Date(at),
     lastUserAgent: last?.ua || null,
   };
+}
+
+// ─── Enrolled devices (agent v2) ─────────────────────────────────────────────
+
+export interface DeviceCheckinResult {
+  limited: boolean;
+  first: boolean;
+  /** The agent version the store last saw, so the route can persist a change. */
+  storedAgentVersion: string | null;
+}
+
+/** One v2 check-in, one store command: vitals into the device hash. The
+ *  command queue is separate (lib/devices/commands.ts), so the script's
+ *  command slot is unused here. */
+export async function checkinDevice(scope: DeviceScope, info: AgentInfo, now = new Date()): Promise<DeviceCheckinResult> {
+  const prevRaw = await live().hgetall(k.devAgent(scope));
+  const prev = parseAgent(prevRaw);
+  const r = await live().checkin({
+    agentKey: k.devAgent(scope),
+    cmdKey: k.devCmdLegacy(scope),
+    getKeys: [],
+    now: now.getTime(),
+    info: JSON.stringify({ ...info, displayId: scope.displayId }),
+    minIntervalMs: MIN_BEAT_INTERVAL_MS,
+    ttlSec: DAY,
+  });
+  return { limited: r.limited, first: r.first, storedAgentVersion: prev?.info.agentVersion ?? null };
+}
+
+export async function getDeviceLive(scope: DeviceScope): Promise<AgentLive | null> {
+  return parseAgent(await live().hgetall(k.devAgent(scope)));
+}
+
+export async function getDeviceLiveMany(scopes: DeviceScope[]): Promise<(AgentLive | null)[]> {
+  const rows = await live().hgetallMany(scopes.map(k.devAgent));
+  return rows.map(parseAgent);
+}
+
+export async function forgetDevice(scope: DeviceScope): Promise<void> {
+  await Promise.all([k.devAgent(scope), k.devCmdLegacy(scope)].map((key) => live().del(key)));
+}
+
+/** An enrollment code handed to a Pi still on the legacy (display-id)
+ *  route, so an existing screen enrols itself. Read once. */
+export async function setLegacyEnrollCode(scope: Scope, code: string): Promise<void> {
+  await live().set(k.legacyEnroll(scope), code, 15 * 60);
+}
+
+export async function takeLegacyEnrollCode(scope: Scope): Promise<string | null> {
+  return live().getdel(k.legacyEnroll(scope));
 }
 
 // ─── Player error bursts and the open-outage flag ───────────────────────────

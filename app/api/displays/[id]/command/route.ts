@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { displays } from '@/lib/db/schema';
+import { devices, displays } from '@/lib/db/schema';
+import { queueDeviceCommand } from '@/lib/devices/commands';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 import { logAudit } from '@/lib/auth/session';
@@ -28,6 +29,7 @@ export async function POST(
   if (!isAgentCommand(body.command)) {
     return Response.json({ error: 'Unknown command' }, { status: 400 });
   }
+  const command = body.command;
 
   const display = await db.query.displays.findFirst({ where: eq(displays.id, id) });
   if (!display || (tenant && display.tenantId !== tenant.id)) {
@@ -35,7 +37,16 @@ export async function POST(
   }
 
   const by = session?.user?.email ?? null;
-  await queueCommand(display, body.command, by);
+  // Enrolled Pis read their own queues; the display-level slot is only for
+  // the legacy agent and for browser reloads.
+  const enrolled = await db.query.devices.findMany({ where: eq(devices.displayId, display.id) });
+  const pis = enrolled.filter((dv) => dv.kind === 'pi');
+  if (pis.length > 0 && body.command !== 'enroll') {
+    await Promise.all(pis.map((dv) => queueDeviceCommand({ tenantId: dv.tenantId, deviceId: dv.id }, command, by)));
+    if (body.command === 'reload') await queueCommand(display, body.command, by); // browser players on the same display too
+  } else {
+    await queueCommand(display, body.command, by);
+  }
 
   if (tenant) {
     await logAudit({

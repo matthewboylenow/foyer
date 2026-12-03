@@ -259,6 +259,23 @@ threshold stretches by the same amount, and the Displays page shows
 apply migration 0015 (`live_kv`), set the Upstash variables on
 production, then deploy.
 
+**Raspberry Pi devices.** A Pi is enrolled with a one-time code from the
+Displays page ("Set up a Raspberry Pi"); the installer exchanges it for a
+device id, a player key (low privilege, lives in the kiosk URL) and an agent
+token (privileged, `/etc/foyer/agent.token`, only ever sent as a bearer
+header), plus the release signing public key. A Pi already running the v1
+agent is enrolled with "Enrol this Pi" on its card: the code is handed over
+on its next check-in and nobody touches the device. Agent commands (reload,
+screenshot, reboot, update, rotate) are per device, expire if not picked up,
+and are acknowledged step by step; the card shows the timeline. Software
+updates install only a release whose manifest the server signed
+(`RELEASE_SIGNING_KEY`, a base64 32-byte Ed25519 seed; generate one with
+`node -e "const c=require('crypto');const k=c.generateKeyPairSync('ed25519').privateKey.export({format:'der',type:'pkcs8'});console.log(k.subarray(k.length-32).toString('base64'))"`
+and set it only in Vercel). Device settings that must survive updates
+(rotation, and later CEC and maintenance) live in `/etc/foyer/local.env`,
+which the updater never writes. `PLAYER_KEY_SECRET` and `AGENT_KEY_SECRET`
+are optional; without them both are derived from `AUTH_SECRET`.
+
 **Quiet hours.** Between `QUIET_HOURS` (default `23-6`, Eastern) players
 heartbeat every ten minutes instead of every minute and the outage cron
 stands down, so the database can suspend overnight. Offline thresholds
