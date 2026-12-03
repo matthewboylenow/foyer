@@ -199,7 +199,10 @@ fi
 
 # ── 3. Kiosk launcher ────────────────────────────────────────────────────────
 say "Installing kiosk launcher"
-cat > /usr/local/bin/foyer-kiosk.sh <<'EOF'
+# Written to a staging file and moved into place: the running launcher is
+# a bash loop reading this very file, and truncating it under bash would
+# crash it (then Chromium would not be restarted on its next exit).
+cat > /usr/local/bin/.foyer-kiosk.sh.new <<'EOF'
 #!/usr/bin/env bash
 # Launched by the desktop session autostart. Rotates the output, then keeps
 # Chromium running in kiosk mode on the display URL. If Chromium exits (a
@@ -267,7 +270,9 @@ FLAGS=(
 # browser error page would be the first thing on the wall.
 wait_for_foyer() {
   local n=0
-  until curl -fsSL --max-time 5 -o /dev/null "$FOYER_URL/api/display/$FOYER_DISPLAY_ID"; do
+  # ?resolve=1 is answered from the live store (no database, not counted as
+  # a page load).
+  until curl -fsS --max-time 5 -o /dev/null "$FOYER_URL/api/display/$FOYER_DISPLAY_ID?resolve=1"; do
     n=$((n + 1)); [[ $n -eq 1 || $((n % 12)) -eq 0 ]] && echo "$(date -Is) waiting for $FOYER_URL (network?)" >>"$LOG"
     if [[ $n -ge 4 && -d "$PROFILE/Default/Service Worker/Database" ]]; then
       echo "$(date -Is) starting offline from the cached player" >>"$LOG"; return 0
@@ -283,7 +288,7 @@ while true; do
   sleep 2
 done
 EOF
-chmod 0755 /usr/local/bin/foyer-kiosk.sh
+chmod 0755 /usr/local/bin/.foyer-kiosk.sh.new && mv -f /usr/local/bin/.foyer-kiosk.sh.new /usr/local/bin/foyer-kiosk.sh
 
 if [[ $AGENT_ONLY -eq 0 ]]; then
 say "Hooking into the session autostart"

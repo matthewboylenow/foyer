@@ -57,7 +57,7 @@ changed file must get a new name (already the rule for `public/media`).
 - Database down: `TenantTheme` falls back to brand defaults; the player
   runs on its cached playlist (localStorage).
 - A broken slide: `SlideErrorBoundary` bans it for the session.
-- A crash above the slide: `PlayerBoundary` shows the parish name, reports
+- A crash above the slide: `PlayerBoundary` shows the tenant's logo on navy, reports
   once and reloads with backoff. Never let the Next.js "Application error"
   page reach a TV.
 - Media: everything permanent lives in `public/media` (CDN, included

@@ -3,7 +3,7 @@
 import { Component, type ReactNode } from 'react';
 import { reportError } from '@/lib/reportError';
 import { reloadPlayer } from '@/lib/player-reload';
-import { resetPlayerCaches } from '@/lib/player/sw-client';
+import { resetPlayerCaches, serverReachable } from '@/lib/player/sw-client';
 
 interface Props {
   displayId: string;
@@ -49,8 +49,11 @@ export class PlayerBoundary extends Component<Props, State> {
     });
     const wait = Math.min(RELOAD_AFTER_MS * 2 ** Math.max(0, crashes - 1), 10 * 60_000);
     this.timer = setTimeout(() => {
-      if (crashes >= RESET_CACHES_AFTER) void resetPlayerCaches().finally(() => reloadPlayer());
-      else reloadPlayer();
+      // Dropping the caches while offline would turn the next reload into a
+      // browser error page; only do it when a fresh copy can be fetched.
+      if (crashes >= RESET_CACHES_AFTER) {
+        void serverReachable(this.props.displayId).then((ok) => (ok ? resetPlayerCaches() : undefined)).finally(() => reloadPlayer());
+      } else reloadPlayer();
     }, wait);
   }
 

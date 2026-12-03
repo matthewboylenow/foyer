@@ -10,7 +10,9 @@ export const dynamic = 'force-static';
  */
 export default function OfflinePage() {
   return (
-    <div className="fixed inset-0 bg-navy-900 flex items-end justify-center p-8">
+    <div className="foyer-display fixed inset-0 bg-navy-900 flex items-end justify-center p-8 cursor-none">
+      {/* Works even when no script can load: the page reloads itself. */}
+      <meta httpEquiv="refresh" content="30" />
       <OfflineRetry />
       <p className="text-cream/40 text-sm font-sans">Waiting for the network…</p>
     </div>

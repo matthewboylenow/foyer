@@ -9,13 +9,39 @@ export function serviceWorkerSupported(): boolean {
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof caches !== 'undefined';
 }
 
-/** Register /sw.js for the display pages. Resolves once a worker controls
- *  this page (or immediately when unsupported). */
+/** Resolves true once a worker controls this page (the very first load is
+ *  not controlled until the worker activates and claims it). */
+export function whenControlled(timeoutMs: number): Promise<boolean> {
+  if (!serviceWorkerSupported()) return Promise.resolve(false);
+  if (navigator.serviceWorker.controller) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+      resolve(!!navigator.serviceWorker.controller);
+    }, timeoutMs);
+    function onChange() {
+      clearTimeout(t);
+      navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+      resolve(true);
+    }
+    navigator.serviceWorker.addEventListener('controllerchange', onChange);
+  });
+}
+
+/**
+ * Register /sw.js for the display pages and, once the worker controls the
+ * page, have it cache this page and its chunks so the next start works
+ * without the network. Resolves with whether the page ended up controlled.
+ */
 export async function registerPlayerServiceWorker(): Promise<boolean> {
   if (!serviceWorkerSupported()) return false;
+  // next dev serves un-hashed chunks; a cache-first worker there is a trap.
+  if (process.env.NODE_ENV !== 'production') return false;
   try {
     await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-    return !!navigator.serviceWorker.controller;
+    const controlled = await whenControlled(20_000);
+    if (controlled) await ask({ type: 'cache-shell', url: window.location.href }, 30_000);
+    return controlled;
   } catch {
     return false;
   }
@@ -45,23 +71,16 @@ function ask<T extends { id?: number }>(msg: Record<string, unknown>, timeoutMs:
 
 /**
  * Fetch every URL into the media cache. Resolves with the URLs that could
- * not be fetched within the deadline (empty when all are ready). Without a
- * controlling worker nothing is cached and the list is returned as
- * "unknown" (null) so the caller can decide to go ahead anyway.
+ * not be fetched within the deadline (empty when all are ready), or null
+ * when no worker controls the page (nothing was cached; the caller decides
+ * whether to go ahead). Waits up to ten seconds for a worker to take over
+ * first, so the first load's warm-up is not lost.
  */
 export async function precacheMedia(urls: string[], timeoutMs: number): Promise<string[] | null> {
   if (urls.length === 0) return [];
-  if (!serviceWorkerSupported() || !navigator.serviceWorker.controller) return null;
+  if (!(await whenControlled(10_000))) return null;
   const r = await ask<{ id: number; failed: string[] }>({ type: 'precache', urls }, timeoutMs);
   return r ? r.failed : urls;
-}
-
-/** Which of these URLs are not in the media cache (null when unknown). */
-export async function missingMedia(urls: string[]): Promise<string[] | null> {
-  if (urls.length === 0) return [];
-  if (!serviceWorkerSupported() || !navigator.serviceWorker.controller) return null;
-  const r = await ask<{ id: number; missing: string[] }>({ type: 'cached?', urls }, 5000);
-  return r ? r.missing : null;
 }
 
 /** Drop the worker and every cache (a bad cached build must not loop). */
@@ -75,5 +94,17 @@ export async function resetPlayerCaches(): Promise<void> {
     await Promise.all(names.filter((n) => n.startsWith('foyer-')).map((n) => caches.delete(n)));
   } catch {
     /* best effort */
+  }
+}
+
+/** Is the server reachable right now? (No database: the resolve endpoint
+ *  answers from the live store.) */
+export async function serverReachable(displayId: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  try {
+    const res = await fetch(`/api/display/${displayId}?resolve=1`, { cache: 'no-store' });
+    return res.ok;
+  } catch {
+    return false;
   }
 }

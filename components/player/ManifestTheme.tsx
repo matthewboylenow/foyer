@@ -48,6 +48,7 @@ export function ManifestTheme({ theme }: { theme: Theme | null }) {
     if (!link) {
       link = document.createElement('link');
       link.rel = 'stylesheet';
+      link.crossOrigin = 'anonymous';
       link.dataset.foyerFonts = '1';
       document.head.appendChild(link);
     }

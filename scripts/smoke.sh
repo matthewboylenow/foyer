@@ -19,4 +19,6 @@ for i in $(seq 1 60); do
   if curl -sf -o /dev/null "http://localhost:$PORT/api/health" 2>/dev/null || grep -q "Ready" /tmp/foyer-smoke-server.log 2>/dev/null; then break; fi
   sleep 1
 done
-BASE_URL="http://localhost:$PORT" node scripts/smoke-player.mjs
+# The smoke test pauses the server (SIGSTOP) to prove the service worker
+# serves the player with nothing on the other end, then resumes it.
+BASE_URL="http://localhost:$PORT" SMOKE_SERVER_PID="$SERVER" node scripts/smoke-player.mjs

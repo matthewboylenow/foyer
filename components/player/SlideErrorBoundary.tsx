@@ -64,10 +64,7 @@ export class SlideErrorBoundary extends Component<Props, State> {
         <div className="relative w-full h-full bg-navy-900 grid place-items-center overflow-hidden">
           <div className="text-center">
             <div className="font-serif text-cream/85 text-6xl font-bold tracking-tight">
-              Foyer
-            </div>
-            <div className="mt-3 text-cream/35 text-xs uppercase tracking-[0.3em]">
-              Saint Helen
+              Welcome
             </div>
           </div>
         </div>

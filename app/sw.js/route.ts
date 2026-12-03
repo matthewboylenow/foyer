@@ -12,7 +12,9 @@ export const dynamic = 'force-static';
  * load (the byte-compare is what triggers an update).
  */
 export async function GET() {
-  const build = process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 12) || process.env.NEXT_BUILD_ID || 'dev';
+  // Evaluated once per build (force-static): the commit on Vercel, else a
+  // timestamp, so every build rotates the shell cache.
+  const build = process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 12) || `b${Date.now().toString(36)}`;
   const body = SERVICE_WORKER_SOURCE.replace('__BUILD__', build);
   return new Response(body, {
     headers: {

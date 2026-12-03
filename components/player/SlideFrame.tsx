@@ -12,8 +12,12 @@ interface SlideFrameProps {
   enterMs?: number;
   exitMs?: number;
   onDone: () => void;
-  /** An <img> inside the slide failed to load (capture phase; these events do not bubble). */
-  onResourceError?: (url: string) => void;
+  /** The slide's own id (slideId above is the per-rotation key). */
+  contentId?: string;
+  /** An <img> inside a slide failed to load (capture phase; these events do
+   *  not bubble). Reports the id of the layer it happened in, which during a
+   *  cross-dissolve may be the outgoing slide. */
+  onResourceError?: (url: string, slideId: string | null) => void;
 }
 
 export function SlideFrame({
@@ -24,6 +28,7 @@ export function SlideFrame({
   exitMs = 500,
   onDone,
   onResourceError,
+  contentId,
 }: SlideFrameProps) {
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
@@ -36,7 +41,10 @@ export function SlideFrame({
     if (!el) return;
     const handler = (e: Event) => {
       const t = e.target as HTMLElement | null;
-      if (t && t.tagName === 'IMG') onResourceErrorRef.current?.((t as HTMLImageElement).currentSrc || (t as HTMLImageElement).src);
+      if (t && t.tagName === 'IMG') {
+        const layer = t.closest<HTMLElement>('[data-slide-id]');
+        onResourceErrorRef.current?.((t as HTMLImageElement).currentSrc || (t as HTMLImageElement).src, layer?.dataset.slideId ?? null);
+      }
     };
     el.addEventListener('error', handler, true);
     return () => el.removeEventListener('error', handler, true);
@@ -51,7 +59,7 @@ export function SlideFrame({
   return (
     <div ref={frameRef} className="absolute inset-0">
       <AnimatePresence mode="sync">
-        <SlideLayer key={slideId} enterMs={enterMs} exitMs={exitMs}>
+        <SlideLayer key={slideId} contentId={contentId} enterMs={enterMs} exitMs={exitMs}>
           {children}
         </SlideLayer>
       </AnimatePresence>
@@ -65,10 +73,12 @@ export function SlideFrame({
 // (ken-burns/glow-pulse/drift) on the outgoing copy.
 function SlideLayer({
   children,
+  contentId,
   enterMs,
   exitMs,
 }: {
   children: React.ReactNode;
+  contentId?: string;
   enterMs: number;
   exitMs: number;
 }) {
@@ -78,6 +88,7 @@ function SlideLayer({
     <motion.div
       className="absolute inset-0"
       data-exiting={!isPresent ? 'true' : undefined}
+      data-slide-id={contentId}
       style={{ willChange: 'opacity, transform' }}
       initial={{ opacity: 0, scale: 1.03 }}
       animate={{ opacity: 1, scale: 1 }}

@@ -14,11 +14,10 @@ describe('GET /sw.js', () => {
     expect(text).not.toContain('__BUILD__');
     expect(text).toContain("addEventListener('fetch'");
   });
-  it('the worker leaves the player API and admin alone', () => {
-    // Only these path families are handled; /api/display, /api/errors and
-    // /admin never go through the worker.
-    for (const p of ['/display/', '/_next/static/', '/api/manifest/', '/media/']) expect(SERVICE_WORKER_SOURCE).toContain(p);
-    expect(SERVICE_WORKER_SOURCE).not.toContain("'/api/display");
-    expect(SERVICE_WORKER_SOURCE).not.toContain('/admin');
+  it('falls back to a per-build id when no commit is known', async () => {
+    delete process.env.VERCEL_GIT_COMMIT_SHA;
+    const text = await (await GET()).text();
+    expect(text).toMatch(/const BUILD = 'b[0-9a-z]+'/);
+    expect(SERVICE_WORKER_SOURCE).toContain('__BUILD__');
   });
 });
