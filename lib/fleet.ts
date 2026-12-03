@@ -1,8 +1,9 @@
-import { and, count, desc, eq, gte, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gt, gte, isNull, lt, lte, min, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { displays, displayEvents, errors, settings, tenants } from '@/lib/db/schema';
+import { devices, displays, displayEvents, errors, overrides, settings, tenants } from '@/lib/db/schema';
 import type { AgentCommand, Display, DisplayEvent, Settings } from '@/lib/db/schema';
 import {
+  agentStatus,
   formatDuration,
   isQuietHour,
   offlineAfterSec,
@@ -14,6 +15,7 @@ import { live, liveDegraded } from '@/lib/live';
 import {
   cached,
   clearOfflineFlag,
+  getDeviceLiveMany,
   getPlayerLiveMany,
   queueAgentCommand,
   recentPlayerErrorCount,
@@ -52,9 +54,12 @@ import { backfillMediaHashes } from '@/lib/media/hash';
 // ─── Display row cache ───────────────────────────────────────────────────────
 
 /** Columns the public player and agent routes need from the display row. */
-export type DisplayCore = Pick<Display, 'id' | 'tenantId' | 'name' | 'active' | 'orientation' | 'hardware' | 'offlineSince'>;
+export type DisplayCore = Pick<Display, 'id' | 'tenantId' | 'name' | 'active' | 'orientation' | 'hardware' | 'offlineSince' | 'defaultContent'>;
 
 const DISPLAY_CACHE_SEC = 10 * 60;
+/** The per-instance memory copy is short: an admin change (orientation,
+ *  default content) must not leave two instances answering differently. */
+const DISPLAY_MEMORY_SEC = 60;
 
 /**
  * The display row, cached for ten minutes in this instance's memory and in
@@ -74,15 +79,15 @@ const memoryDisplays = new Map<string, { at: number; d: DisplayCore | null }>();
 export async function getDisplayCached(displayId: string): Promise<DisplayCore | null> {
   if (!/^[0-9a-f-]{36}$/i.test(displayId)) return null;
   const mem = memoryDisplays.get(displayId);
-  if (mem && Date.now() - mem.at < DISPLAY_CACHE_SEC * 1000) return mem.d;
+  if (mem && Date.now() - mem.at < DISPLAY_MEMORY_SEC * 1000) return mem.d;
   // The cache key must not depend on the tenant we do not know yet, so
   // display lookups live under a reserved "global" scope.
   const hit = await cached<{ d: DisplayCore | null }>('global', `display:${displayId}`, DISPLAY_CACHE_SEC, async () => {
     const row = await db.query.displays.findFirst({
       where: eq(displays.id, displayId),
-      columns: { id: true, tenantId: true, name: true, active: true, orientation: true, hardware: true },
+      columns: { id: true, tenantId: true, name: true, active: true, orientation: true, hardware: true, defaultContent: true },
     });
-    return { d: row ? { ...row, offlineSince: null } : null };
+    return { d: row ? { ...row, defaultContent: row.defaultContent ?? null, offlineSince: null } : null };
   });
   memoryDisplays.set(displayId, { at: Date.now(), d: hit.d });
   return hit.d;
@@ -377,7 +382,7 @@ export async function sendDisplayAlert(
       : kind === 'down'
       ? [
           `The "${display.name}"${where} screen has stopped checking in.`,
-          info.since ? `Last seen ${info.since.toLocaleString('en-US', { timeZone: 'America/New_York' })} Eastern.` : '',
+          info.since ? `Last seen ${info.since.toLocaleString('en-US', { timeZone: s?.timezone || 'UTC', timeZoneName: 'short' })}.` : '',
           '',
           'Things to check: is the TV on and set to the right input? Is the Pi or player powered and on the network?',
           'You can reboot it or take a screenshot from the Displays page:',
@@ -410,6 +415,9 @@ export async function sendDisplayAlert(
 export async function runDisplayCheck(now = new Date()): Promise<{ checked: number; newOutages: number; alerted: number; errorAlerts?: number; quiet?: boolean; housekeeping?: boolean }> {
   // Overnight the lobby is dark and the players beat slowly; touching the
   // database every five minutes would only keep it awake.
+  // Readiness alerts for coming events run even overnight (a 2 h warning
+  // for an 8 AM event lands at 6).
+  await preEventAlerts(now).catch((err) => console.error('[fleet] pre-event alerts failed', err));
   if (isQuietHour(now)) return { checked: 0, newOutages: 0, alerted: 0, quiet: true };
 
   // The active display list is cached in the live store for ten minutes:
@@ -543,4 +551,78 @@ export async function pruneLegacyLoadEvents(now = new Date()): Promise<number> {
     .where(and(eq(displayEvents.kind, 'load'), lt(displayEvents.at, cutoff)))
     .returning({ id: displayEvents.id });
   return rows.length;
+}
+
+// ─── Scheduled events: are the screens ready? ───────────────────────────────
+
+/**
+ * Before an override starts (24 h and 2 h ahead), check every Raspberry Pi
+ * it targets: online, and every file of the current manifest on disk
+ * (the manifest lists upcoming media too, so "nothing missing" means the
+ * event's files are there). Email the alert list once per window when a
+ * device is not ready. Runs from the cron; one small Neon read per tenant
+ * per run, nothing when no override is coming up.
+ */
+export async function preEventAlerts(now = new Date()): Promise<number> {
+  const windows: { label: string; ms: number }[] = [{ label: '24h', ms: 24 * 3600_000 }, { label: '2h', ms: 2 * 3600_000 }];
+  // Live-store hint first (set by touchPubOverrides): no override starting
+  // within 25 h means no Neon read, so quiet hours stay quiet.
+  const hint = await live().get('global:nextOverrideStart');
+  if (hint !== null && (hint === '' || Number(hint) > now.getTime() + 25 * 3600_000)) return 0;
+  const soon = await db.query.overrides.findMany({
+    where: and(eq(overrides.active, true), gte(overrides.startAt, now), lte(overrides.startAt, new Date(now.getTime() + 24 * 3600_000 + 10 * 60_000))),
+  });
+  // Refresh the hint from the true next start across every tenant (not from
+  // the 24 h window above, which would hide anything further out).
+  const [{ next }] = await db.select({ next: min(overrides.startAt) }).from(overrides).where(and(eq(overrides.active, true), gt(overrides.startAt, now)));
+  await live().set('global:nextOverrideStart', next ? String(new Date(next).getTime()) : '', 7 * 24 * 3600).catch(() => {});
+  let sent = 0;
+  for (const o of soon) {
+    const startsIn = new Date(o.startAt as Date).getTime() - now.getTime();
+    const win = windows.find((w) => startsIn <= w.ms && startsIn > w.ms - 10 * 60_000);
+    if (!win) continue;
+    const claimKey = `t:${o.tenantId}:evalert:${o.id}:${win.label}`;
+    if (await live().get(claimKey)) continue;
+    const targets = (o.targetDisplays as string[]) ?? [];
+    const rows = await db.query.devices.findMany({ where: eq(devices.tenantId, o.tenantId) });
+    const relevant = rows.filter((dv) => dv.kind === 'pi' && (targets.length === 0 || targets.includes(dv.displayId)));
+    if (relevant.length === 0) continue;
+    const lives = await getDeviceLiveMany(relevant.map((dv) => ({ tenantId: dv.tenantId, deviceId: dv.id, displayId: dv.displayId })));
+    const notReady = relevant.map((dv, i) => {
+      const lv = lives[i];
+      const online = agentStatus(lv?.lastSeen ?? null, now.getTime()) === 'online';
+      const missing = lv?.info.mediaMissing ?? [];
+      const reason = !online ? 'offline' : missing.length ? `missing ${missing.length} file${missing.length === 1 ? '' : 's'} (${missing.slice(0, 3).join(', ')})` : null;
+      return reason ? `${dv.name}: ${reason}` : null;
+    }).filter((x): x is string => x !== null);
+    if (notReady.length === 0) continue;
+    // Claimed only when there is something to say, so a transient miss
+    // does not spend the window.
+    if ((await live().incr(claimKey, 48 * 3600)) !== 1) continue;
+    const { settings: s, name } = await tenantContext(o.tenantId);
+    const to = parseEmailList(s?.alertEmails);
+    if (to.length === 0) continue;
+    const when = new Date(o.startAt as Date).toLocaleString('en-US', { timeZone: s?.timezone || 'UTC', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    try {
+      await getResend().emails.send({
+        from: resolveFromAddress(s),
+        to,
+        subject: `Not ready for "${o.name}" (${win.label} away)`,
+        text: [
+          `"${o.name}" starts ${when}. These screens are not ready:`,
+          '',
+          ...notReady.map((l) => `  - ${l}`),
+          '',
+          'An offline Pi needs power and network; a Pi missing files is still downloading or cannot reach them.',
+          `${process.env.NEXT_PUBLIC_APP_URL ?? process.env.AUTH_URL ?? ''}/admin/displays`,
+          '',
+          `— ${name}`,
+        ].join('\n'),
+      });
+      sent++;
+    } catch (err) {
+      console.error('[fleet] pre-event alert failed', err);
+    }
+  }
+  return sent;
 }

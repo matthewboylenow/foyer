@@ -243,11 +243,14 @@ A command is a Redis hash with an explicit state:
 
 ### 2.4 Versioned, immutable manifests
 
-The manifest is a pure function of a **version document**: `{snapshotId,
-displayId, orientation, displayActive, settingsUpdatedAt, overridesHash,
-defaultContent, boundary}` where `boundary` is the most recent schedule
-boundary in the past (from the publish-time zset of every dated slide and
-override start/end). `version = sha256(canonical JSON)`. Every input that
+The manifest is a pure function of a **version document**: `{schema,
+snapshotId, displayId, orientation, displayActive, settingsUpdatedAt,
+overrides (fingerprint), overrideId (the winner for this display at the
+time of hashing), defaultContent, boundary, quiet}` where `boundary` is the
+most recent dated-slide boundary in the past (from the snapshot). The
+override winner is computed at heartbeat time from the compact schedules
+kept in the pointer record, so no boundary bookkeeping decides when an
+override is on. `version = sha256(canonical JSON)[0..16]`. Every input that
 changes the content is in the hash; nothing else is. Upcoming dated
 slides are included in full with their windows (the device decides what to
 prefetch), so the manifest does not depend on "today".
@@ -464,7 +467,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-03): PR 1 to PR 4 merged and in production; PR 5 open.
+Status (2026-12-03): PR 1 to PR 5 merged and in production; PR 6 open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
@@ -520,10 +523,20 @@ Status (2026-12-03): PR 1 to PR 4 merged and in production; PR 5 open.
   managed policy allowing Foyer's origin to reach 127.0.0.1.
 
 **Priority 4: scheduled events before Christmas**
-- PR 6 `overrides`: overrides with priority, windows, recurrence and
-  conflict checks; external URL content; default content per display
-  (Church Left → Prayer Wall); emergency and temporary overrides; event
-  readiness on the dashboard and pre-event alerts.
+- PR 6 `overrides`: `overrides` table (kind slides/collection/url,
+  targets, priority, window, weekly rule in the tenant's `settings.timezone`,
+  manual end), conflict refusal at save, `touchPubOverrides` folding the
+  fingerprint (rows + referenced live slides) and the compact schedules
+  into the pointer (schema 3; `overrides`, `overrideId` and
+  `defaultContent` in the version document; the winner is chosen at
+  heartbeat time); builder applies the named override (empty → default
+  content) or the display's default web page;
+  `external_url` template (iframe in the canvas, reachability fallback);
+  Admin → Overrides with the emergency form and "End now"; Displays card
+  shows the override in effect and the next scheduled change, and sets a
+  default web page; cron pre-event alerts 24 h / 2 h ahead for Pis that
+  are offline or missing files. Media hash backfill now bumps the version.
+  Display groups and bulk assignment stay in PR 8.
 
 **Priority 5: device management**
 - PR 7 `dashboard-v2`: the full card, command timeline, maintenance mode,

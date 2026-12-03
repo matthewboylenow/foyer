@@ -91,6 +91,8 @@ function defaultContent(templateType: TemplateKey): SlideContent {
       return { templateType, headline: 'Your Parish in Your Pocket', body: 'Mass readings. Livestreams. All in one app.', url: 'sainthelen.org/app' };
     case 'poster':
       return { templateType, fit: 'contain', caption: '' };
+    case 'external_url':
+      return { templateType, url: '', refreshMin: 60 };
   }
 }
 
@@ -1315,6 +1317,35 @@ function TemplateFields({
               <Label>QR caption</Label>
               <Input value={c.qrLabel ?? ''} onChange={(e) => set('qrLabel', e.target.value)} placeholder="Scan to sign up" />
             </div>
+          </div>
+        </div>
+      );
+    }
+    case 'external_url': {
+      const c = content as Extract<SlideContent, { templateType: 'external_url' }>;
+      return (
+        <div className="space-y-4">
+          <div className="space-y-1">
+            <Label>Web page address</Label>
+            <Input value={c.url ?? ''} onChange={(e) => set('url', e.target.value)} placeholder="https://" inputMode="url" />
+            <p className="text-xs text-navy/50">
+              Shown full screen. The site must allow being embedded by this app (its Content-Security-Policy
+              frame-ancestors); your own sites can be set to allow it.
+            </p>
+          </div>
+          <div className="space-y-1">
+            <Label>Reload the page every</Label>
+            <select
+              value={String(c.refreshMin ?? 60)}
+              onChange={(e) => set('refreshMin', Number(e.target.value))}
+              className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
+            >
+              <option value="5">5 minutes</option>
+              <option value="15">15 minutes</option>
+              <option value="60">hour</option>
+              <option value="360">6 hours</option>
+              <option value="1440">day</option>
+            </select>
           </div>
         </div>
       );

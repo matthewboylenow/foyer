@@ -6,8 +6,9 @@ import { WeeklyAssociation } from './WeeklyAssociation';
 import { SanctuaryCandle } from './SanctuaryCandle';
 import { AppPromo } from './AppPromo';
 import { Poster } from './Poster';
+import { ExternalUrl } from './ExternalUrl';
 
-export { ParishIdentity, WelcomeQuote, General, MassSchedule, WeeklyAssociation, SanctuaryCandle, AppPromo, Poster };
+export { ParishIdentity, WelcomeQuote, General, MassSchedule, WeeklyAssociation, SanctuaryCandle, AppPromo, Poster, ExternalUrl };
 
 export const templates = {
   parish_identity: {
@@ -65,6 +66,15 @@ export const templates = {
     defaultWeight: 1.0,
     label: 'Poster / Flyer',
     description: 'A finished flyer, full screen, with an optional caption and QR code.',
+  },
+  external_url: {
+    component: ExternalUrl,
+    // A web page is normally the whole show (a display's default content or
+    // an override); in a rotation it gets a generous turn.
+    defaultDurationSec: 60,
+    defaultWeight: 1.0,
+    label: 'Web page',
+    description: 'A live web page full screen: the Prayer Wall, a livestream page, a parish site.',
   },
 } as const;
 

@@ -23,6 +23,7 @@ export const slideTemplateEnum = pgEnum('slide_template', [
   'sanctuary_candle',
   'app_promo',
   'poster',
+  'external_url',
 ]);
 
 export const scheduleTypeEnum = pgEnum('schedule_type', [
@@ -52,6 +53,9 @@ export const displays = pgTable('displays', {
    *  values like 'square' later without a migration. Drives which
    *  content (`content` vs `contentLandscape`) the player receives. */
   orientation: text('orientation').default('portrait').notNull(),
+  /** What this screen shows when no override applies: the published
+   *  playlist (null) or an external web page (the Prayer Wall). */
+  defaultContent: jsonb('default_content').$type<DisplayDefaultContent | null>(),
   /** ID of the slide the player last reported as currently visible. Null
    *  if the player has never heart-beat (new display) or after a wipe. */
   currentSlideId: uuid('current_slide_id'),
@@ -189,8 +193,58 @@ export const settings = pgTable('settings', {
    *  gets one "down" email, and one "back" email when it recovers. */
   alertEmails: text('alert_emails'),
   alertOfflineAfterMin: integer('alert_offline_after_min').default(10).notNull(),
+  /** IANA time zone for recurring schedules and dates shown to this
+   *  tenant's admins. Per tenant: nothing about a place is hard-coded. */
+  timezone: text('timezone').default('UTC').notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+/**
+ * An override puts other content on some screens for a while: a funeral
+ * notice at priority 100, a parish mission's slides every evening for a
+ * week, the Prayer Wall during Adoration. The highest priority active
+ * override wins; when it ends the default content is back on its own
+ * (lib/overrides). Overrides are live, not staged: saving one changes
+ * the screens within a heartbeat.
+ */
+export const overrides = pgTable('overrides', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id),
+  name: text('name').notNull(),
+  /** 'slides' (chosen slides), 'collection' (every active slide of one), 'url' (a web page). */
+  kind: text('kind').$type<OverrideKind>().notNull(),
+  content: jsonb('content').$type<OverrideContent>().notNull(),
+  /** Display ids; empty = every display of the tenant. */
+  targetDisplays: jsonb('target_displays').$type<string[]>().default([]).notNull(),
+  /** 100 = emergency, 50 = normal (the legacy slide `priority` flag), 10 = background. */
+  priority: integer('priority').default(50).notNull(),
+  /** Window. Null start = already; null end = until ended by hand. */
+  startAt: timestamp('start_at', { withTimezone: true }),
+  endAt: timestamp('end_at', { withTimezone: true }),
+  /** Weekly rule inside the window, in the tenant's time zone. */
+  recurrence: jsonb('recurrence').$type<OverrideRecurrence | null>(),
+  active: boolean('active').default(true).notNull(),
+  /** Set by "End now": the override is over whatever its window says. */
+  endedAt: timestamp('ended_at', { withTimezone: true }),
+  createdBy: text('created_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [index('overrides_tenant_idx').on(t.tenantId)]);
+
+export type OverrideKind = 'slides' | 'collection' | 'url';
+export type OverrideContent =
+  | { kind: 'slides'; slideIds: string[]; /** Created by the emergency form; its slides are retired with it. */ emergency?: boolean }
+  | { kind: 'collection'; collectionId: string }
+  | { kind: 'url'; url: string; refreshMin?: number };
+export type OverrideRecurrence = {
+  /** 0 = Sunday … 6 = Saturday, in the tenant's time zone. */
+  days: number[];
+  /** HH:MM local. */
+  start: string;
+  end: string;
+};
+export type Override = typeof overrides.$inferSelect;
+export type DisplayDefaultContent = { kind: 'playlist' } | { kind: 'url'; url: string; refreshMin?: number };
 
 /**
  * A "Collection" groups slides into editorial packs (e.g. "Easter Triduum",
@@ -541,7 +595,16 @@ export type AppPromoContent = {
   bgImageMediaId?: string;
 };
 
+/** A web page, full screen (the Prayer Wall, a livestream page). */
+export type ExternalUrlContent = {
+  templateType: 'external_url';
+  url: string;
+  /** Reload the page this often (minutes); default 60. */
+  refreshMin?: number;
+};
+
 export type SlideContent =
+  | ExternalUrlContent
   | ParishIdentityContent
   | WelcomeQuoteContent
   | GeneralContent

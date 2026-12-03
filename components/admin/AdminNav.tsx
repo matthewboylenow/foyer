@@ -18,6 +18,7 @@ import {
   Menu,
   X,
   LogOut,
+  Zap,
 } from 'lucide-react';
 import {
   DropdownMenu,
@@ -32,6 +33,7 @@ interface NavLink {
     | '/admin/slides'
     | '/admin/import'
     | '/admin/schedule'
+    | '/admin/overrides'
     | '/admin/displays'
     | '/admin/media'
     | '/admin/audit'
@@ -50,6 +52,7 @@ const PRIMARY: NavLink[] = [
 
 const SECONDARY: NavLink[] = [
   { href: '/admin/schedule', label: 'Schedule', icon: CalendarDays },
+  { href: '/admin/overrides', label: 'Overrides', icon: Zap },
   { href: '/admin/media', label: 'Library', icon: Images },
   { href: '/admin/audit', label: 'Activity', icon: Activity },
   { href: '/admin/users', label: 'Users', icon: UsersIcon },

@@ -1,5 +1,6 @@
-import { and, desc, eq, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, lt, notLike, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { EMERGENCY_SOURCE_PREFIX } from '@/lib/overrides/store';
 import { playlistSnapshots, slides } from '@/lib/db/schema';
 import type { PlaylistSnapshot, Slide, SnapshotSlide } from '@/lib/db/schema';
 import { buildPubRecord, setPubRecord } from '@/lib/manifest/pointer';
@@ -78,7 +79,8 @@ export async function publishPlaylist(
   reason: PublishReason = 'manual',
 ): Promise<PlaylistSnapshot> {
   const [rows, sourceHash] = await Promise.all([
-    db.query.slides.findMany({ where: and(eq(slides.tenantId, tenantId), eq(slides.active, true)) }),
+    // Emergency slides belong to their override, never to a publish.
+    db.query.slides.findMany({ where: and(eq(slides.tenantId, tenantId), eq(slides.active, true), or(isNull(slides.sourceId), notLike(slides.sourceId, `${EMERGENCY_SOURCE_PREFIX}%`))) }),
     computeSourceHash(tenantId),
   ]);
   const snapshotSlides = rows.map(toSnapshotSlide);
@@ -140,7 +142,8 @@ export interface PublishStatus {
 export async function getPublishStatus(tenantId: string): Promise<PublishStatus> {
   const snapshot = await getLatestSnapshot(tenantId);
   const live = await db.query.slides.findMany({
-    where: eq(slides.tenantId, tenantId),
+    // Emergency slides are not part of the publishable set.
+    where: and(eq(slides.tenantId, tenantId), or(isNull(slides.sourceId), notLike(slides.sourceId, `${EMERGENCY_SOURCE_PREFIX}%`))),
     columns: { id: true, title: true, active: true, updatedAt: true },
   });
 

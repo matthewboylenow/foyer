@@ -1,5 +1,8 @@
 import { eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { getPubRecord, versionDocFor, versionOf, nextBoundaryAfter } from '@/lib/manifest/pointer';
+import { expand, nextOverrideChange, occurrenceEndAt } from '@/lib/overrides/schedule';
+import { getManifestText, rememberVersionDoc } from '@/lib/manifest/build';
 import { devices, displays, slides, media, settings, type SlideWithContent } from '@/lib/db/schema';
 import type { DeviceConfig, DeviceKind } from '@/lib/db/schema';
 import type { AgentInfo, DisplayEvent, DisplayViewport } from '@/lib/db/schema';
@@ -60,6 +63,16 @@ export interface DisplayStatusPayload {
   degraded: boolean;
   /** Enrolled devices on this display (agent v2), with their own liveness and command timeline. */
   devices: DeviceStatus[];
+  /** What the screen should be showing right now (from the version document). */
+  content: {
+    /** The override in effect, if any. */
+    override: { id: string; name: string; priority: number; endsAt: string | null; empty?: boolean } | null;
+    defaultKind: 'playlist' | 'url';
+    /** The next instant the content changes on its own (a dated slide or an override starting or ending). */
+    nextChangeAt: string | null;
+    /** The manifest version this screen should be on. */
+    expectedVersion: string | null;
+  };
 }
 
 export interface DeviceStatus {
@@ -197,6 +210,48 @@ export async function GET() {
     ),
   );
 
+  // Content in effect per display: version from the pointer, override and
+  // default kind from the manifest (store or one build).
+  const pub = await getPubRecord(tenant.id);
+  const contentByDisplay = await Promise.all(
+    rows.map(async (d) => {
+      if (!pub) return { override: null, defaultKind: (d.defaultContent?.kind === 'url' ? 'url' : 'playlist') as 'url' | 'playlist', nextChangeAt: null, expectedVersion: null };
+      const doc = versionDocFor(d, pub, nowDate);
+      const version = versionOf(doc);
+      let override: DisplayStatusPayload['content']['override'] = null;
+      let defaultKind: 'playlist' | 'url' = d.defaultContent?.kind === 'url' ? 'url' : 'playlist';
+      try {
+        // Store first; the version document is remembered (and the manifest
+        // built) only when nothing has it yet.
+        let text = await getManifestText(version);
+        if (!text) {
+          await rememberVersionDoc(doc);
+          text = await getManifestText(version);
+        }
+        if (text) {
+          const m = JSON.parse(text) as { override?: DisplayStatusPayload['content']['override']; defaultKind?: 'playlist' | 'url' };
+          override = m.override ?? null;
+          defaultKind = m.defaultKind ?? defaultKind;
+        }
+      } catch {
+        /* the dashboard still shows the version */
+      }
+      // The next change for *this* screen: its overrides' starts and ends,
+      // or the next dated-slide boundary.
+      const zone = pub.timezone || 'UTC';
+      const compact = (pub.overrides ?? []).map(expand);
+      const nextOv = nextOverrideChange(compact, d.id, zone, nowDate);
+      const nextSlide = nextBoundaryAfter(pub, nowDate);
+      const candidates = [nextOv?.getTime() ?? null, nextSlide].filter((x): x is number => x !== null);
+      if (override && doc.overrideId) {
+        const o = compact.find((c) => c.id === doc.overrideId);
+        const end = o ? occurrenceEndAt(o, zone, nowDate) : null;
+        override = { ...override, endsAt: end ? end.toISOString() : override.endsAt };
+      }
+      return { override, defaultKind, nextChangeAt: candidates.length ? new Date(Math.min(...candidates)).toISOString() : null, expectedVersion: version };
+    }),
+  );
+
   const result: DisplayStatusPayload[] = rows.map((d, i) => {
     const liveState = lives[i];
     const agent = agents[i];
@@ -304,6 +359,7 @@ export async function GET() {
       viewport: liveState?.viewport ?? d.viewport ?? null,
       degraded: liveDegraded(),
       devices: displayDevices,
+      content: contentByDisplay[i],
     };
   });
 

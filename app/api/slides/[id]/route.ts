@@ -6,6 +6,8 @@ import { logAudit } from '@/lib/auth/session';
 import { getCurrentTenant } from '@/lib/tenant';
 import { diffObjects } from '@/lib/diff';
 import { publishPlaylist } from '@/lib/publish';
+import { touchPubOverrides } from '@/lib/manifest/pointer';
+import { afterSlideWrite } from '@/lib/overrides/store';
 
 export async function GET(
   _req: Request,
@@ -126,6 +128,9 @@ export async function PATCH(
     await publishPlaylist(tenant.id, session?.user?.email ?? null, 'takeover');
   }
 
+  // An override may be showing this slide right now (overrides read live
+  // rows); the pointer touch moves the version only if one does.
+  if (tenant) await touchPubOverrides(tenant.id).catch(() => {});
   return Response.json(updated);
 }
 
@@ -144,6 +149,7 @@ export async function DELETE(
   // Snapshot before delete so the audit row carries enough state to recover.
   const existing = await db.query.slides.findFirst({ where: eq(slides.id, id) });
   await db.delete(slides).where(eq(slides.id, id));
+  if (tenant) await afterSlideWrite(tenant.id);
 
   if (tenant) {
     await logAudit({

@@ -7,6 +7,7 @@ import { invalidateDeviceCache } from '@/lib/devices/auth';
 import { forgetDevice } from '@/lib/live/state';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
+import { checkWebPageUrl } from '@/lib/overrides/store';
 
 export async function PATCH(
   req: Request,
@@ -34,6 +35,17 @@ export async function PATCH(
   }
   if ('hardware' in body) {
     update.hardware = ['pi', 'optisigns', 'browser'].includes(body.hardware) ? body.hardware : 'browser';
+  }
+  if ('defaultContent' in body) {
+    // null or {kind:'playlist'} → the playlist; {kind:'url', url, refreshMin?} → a web page.
+    const dc = body.defaultContent as { kind?: string; url?: string; refreshMin?: number } | null;
+    if (!dc || dc.kind === 'playlist') update.defaultContent = null;
+    else if (dc.kind === 'url' && typeof dc.url === 'string') {
+      const checked = checkWebPageUrl(dc.url);
+      if ('error' in checked) return Response.json({ error: checked.error }, { status: 400 });
+      const refreshMin = Number(dc.refreshMin);
+      update.defaultContent = { kind: 'url', url: checked.url, refreshMin: Number.isFinite(refreshMin) && refreshMin >= 1 ? Math.min(1440, Math.round(refreshMin)) : 60 };
+    } else return Response.json({ error: 'Bad default content' }, { status: 400 });
   }
 
   const [updated] = await db.update(displays).set(update).where(eq(displays.id, id)).returning();
