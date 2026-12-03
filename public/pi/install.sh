@@ -1,65 +1,74 @@
 #!/usr/bin/env bash
 #
-# Foyer kiosk installer for Raspberry Pi
-# ======================================
+# Foyer kiosk installer for Raspberry Pi (v2)
+# ==========================================
 #
 # Turns a Raspberry Pi running Raspberry Pi OS 64-bit (Lite or Desktop,
 # Bookworm or newer) into a fullscreen signage player for one Foyer display,
-# and installs the small agent that reports the Pi's health to the Foyer
-# admin and carries out remote reboot / reload / screenshot requests.
-#
-# Raspberry Pi OS Lite is the recommended base: the installer adds the
-# labwc Wayland compositor and starts it straight from the console on tty1
-# (no display manager, no desktop), which boots faster and has less to go
-# wrong. On the Desktop edition it hooks into the existing session instead.
+# enrols it as a device with its own credentials, and installs the agent
+# that reports the Pi's health and carries out remote commands.
 #
 # Usage (run on the Pi, from the Displays page "Set up a Raspberry Pi"):
 #
 #   curl -fsSL https://YOUR-FOYER-HOST/pi/install.sh | sudo bash -s -- \
-#     --url https://YOUR-FOYER-HOST --display DISPLAY-UUID [--rotate 90] [--reboot]
+#     --url https://YOUR-FOYER-HOST --enroll ABCD-2345 [--rotate 90] [--tailscale] [--reboot]
 #
 # Options:
 #   --url URL          Foyer base URL (no trailing slash)
-#   --display UUID     The display id from the admin (the last part of the kiosk URL)
-#   --rotate DEG       Screen rotation for a portrait TV: 90 (default), 270, or 0 for landscape
+#   --enroll CODE      One-time enrollment code from the Displays page (15 minutes, single use)
+#   --display UUID     Legacy: install against a display id without enrolling (the agent then
+#                      waits for an enrollment code handed over from the Displays page)
+#   --rotate DEG       Screen rotation: 90 (default), 270, 180, or 0 for landscape. Kept in
+#                      /etc/foyer/local.env and never touched by updates.
 #   --user NAME        Desktop user that auto-logs in (default: the user who ran sudo, or "pi")
 #   --hostname NAME    Optional: set the Pi's hostname (e.g. foyer-lobby)
-#   --agent-only       Only (re)install the agent; leave the kiosk setup alone
+#   --tailscale        Join your Tailscale tailnet. The auth key is read from the terminal
+#                      (hidden) or from --tailscale-key-file; it is never put on the command
+#                      line, in logs, or kept on disk.
+#   --tailscale-key-file PATH
+#   --agent-only       Only (re)install the agent, launcher and units; keep identity,
+#                      credentials and local settings exactly as they are
 #   --reboot           Reboot when done
 #
 # What it does:
-#   1. Installs Chromium, wlr-randr, grim, jq, curl (and labwc + seatd on Lite).
-#   2. Writes /etc/foyer/foyer.env with the URL, display id and rotation.
-#   3. Installs /usr/local/bin/foyer-kiosk.sh and hooks it into the session
-#      autostart (labwc, wayfire and X11/LXDE are all covered — only the
-#      active one runs).
-#   4. Lite: console auto-login on tty1 that execs labwc. Desktop: auto-login
-#      to the desktop. Both: screen blanking off.
+#   1. Installs Chromium, wlr-randr, grim, jq, curl, iw (and labwc + seatd on Lite).
+#   2. Enrols with the code: writes /etc/foyer/foyer.env (URL, display, device), the
+#      agent token and player key, and the release signing public key.
+#   3. Installs /usr/local/bin/foyer-kiosk.sh and hooks it into the session autostart.
+#   4. Lite: console auto-login on tty1 that execs labwc. Desktop: auto-login to the
+#      desktop. Both: screen blanking off.
 #   5. Installs the agent as a systemd timer (every 60 s).
-#   6. Adds a weekly 4 AM reboot (Mondays) as a belt-and-braces refresh.
+#   6. Adds a weekly 4 AM reboot (Mondays).
 #
-# Re-running is safe: every file is rewritten in place.
+# Re-running with --agent-only is what the agent's "update" does; it changes no settings.
 
 set -euo pipefail
 
 FOYER_URL=""
 DISPLAY_ID=""
-ROTATE="90"
+ENROLL_CODE=""
+ROTATE=""
 KIOSK_USER="${SUDO_USER:-pi}"
 NEW_HOSTNAME=""
 AGENT_ONLY=0
 DO_REBOOT=0
+TAILSCALE=0
+TAILSCALE_KEY_FILE=""
+ETC=/etc/foyer
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --url) FOYER_URL="${2%/}"; shift 2 ;;
     --display) DISPLAY_ID="$2"; shift 2 ;;
+    --enroll) ENROLL_CODE="$2"; shift 2 ;;
     --rotate) ROTATE="$2"; shift 2 ;;
     --user) KIOSK_USER="$2"; shift 2 ;;
     --hostname) NEW_HOSTNAME="$2"; shift 2 ;;
+    --tailscale) TAILSCALE=1; shift ;;
+    --tailscale-key-file) TAILSCALE=1; TAILSCALE_KEY_FILE="$2"; shift 2 ;;
     --agent-only) AGENT_ONLY=1; shift ;;
     --reboot) DO_REBOOT=1; shift ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -67,13 +76,23 @@ done
 if [[ $EUID -ne 0 ]]; then
   echo "Run with sudo." >&2; exit 1
 fi
-if [[ -z "$FOYER_URL" || -z "$DISPLAY_ID" ]]; then
-  echo "Both --url and --display are required." >&2; exit 1
+
+# --agent-only reads the existing identity and changes no settings.
+if [[ $AGENT_ONLY -eq 1 ]]; then
+  # shellcheck disable=SC1091
+  [[ -f "$ETC/foyer.env" ]] && source "$ETC/foyer.env"
+  FOYER_URL="${FOYER_URL:-}"; DISPLAY_ID="${FOYER_DISPLAY_ID:-$DISPLAY_ID}"; KIOSK_USER="${FOYER_USER:-$KIOSK_USER}"
 fi
-if ! [[ "$DISPLAY_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+if [[ -z "$FOYER_URL" ]]; then
+  echo "--url is required." >&2; exit 1
+fi
+if [[ $AGENT_ONLY -eq 0 && -z "$ENROLL_CODE" && -z "$DISPLAY_ID" ]]; then
+  echo "Give --enroll CODE (from the Displays page) or, for a legacy install, --display UUID." >&2; exit 1
+fi
+if [[ -n "$DISPLAY_ID" ]] && ! [[ "$DISPLAY_ID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
   echo "--display should be the display UUID (36 characters)." >&2; exit 1
 fi
-if ! [[ "$ROTATE" =~ ^(0|90|180|270)$ ]]; then
+if [[ -n "$ROTATE" ]] && ! [[ "$ROTATE" =~ ^(0|90|180|270)$ ]]; then
   echo "--rotate must be 0, 90, 180 or 270." >&2; exit 1
 fi
 if ! id "$KIOSK_USER" >/dev/null 2>&1; then
@@ -89,11 +108,12 @@ as_user() { sudo -u "$KIOSK_USER" -H "$@"; }
 if dpkg -s lightdm >/dev/null 2>&1; then EDITION=desktop; else EDITION=lite; fi
 
 # ── 1. Packages ──────────────────────────────────────────────────────────────
+if [[ $AGENT_ONLY -eq 0 ]]; then
 say "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # Chromium is "chromium" on Trixie and "chromium-browser" on Bookworm.
-apt-get install -y -qq --no-install-recommends curl jq wlr-randr grim >/dev/null || true
+apt-get install -y -qq --no-install-recommends curl jq wlr-randr grim iw >/dev/null || true
 apt-get install -y -qq --no-install-recommends chromium >/dev/null 2>&1 \
   || apt-get install -y -qq --no-install-recommends chromium-browser >/dev/null
 # X11 fallbacks (harmless if the session is Wayland).
@@ -106,32 +126,78 @@ if [[ "$EDITION" == "lite" ]]; then
   for g in video render input seat tty; do usermod -aG "$g" "$KIOSK_USER" 2>/dev/null || true; done
 fi
 
+fi # packages (skipped on --agent-only: an update must not run apt)
+
 CHROMIUM_BIN="$(command -v chromium || command -v chromium-browser || true)"
 if [[ -z "$CHROMIUM_BIN" ]]; then
   echo "Chromium did not install; check apt output." >&2; exit 1
 fi
 
-# ── 2. Config ────────────────────────────────────────────────────────────────
-say "Writing /etc/foyer/foyer.env"
-install -d -m 0755 /etc/foyer
-cat > /etc/foyer/foyer.env <<EOF
-# Written by install.sh — edit and reboot to change.
+# ── 2. Identity, enrollment, local settings ─────────────────────────────────
+install -d -m 0755 "$ETC"
+if [[ $AGENT_ONLY -eq 0 ]]; then
+  DEVICE_ID=""
+  DISPLAY_NAME=""
+  if [[ -n "$ENROLL_CODE" ]]; then
+    say "Enrolling this Pi"
+    hn="$(hostname)"; [[ -n "$NEW_HOSTNAME" ]] && hn="$NEW_HOSTNAME"
+    model="$(tr -d '\0' 2>/dev/null < /proc/device-tree/model || echo '')"
+    body="$(jq -n --arg code "$ENROLL_CODE" --arg hostname "$hn" --arg model "$model" --arg agentVersion "installer" \
+      '{code:$code, hostname:$hostname, model:$model, agentVersion:$agentVersion}')"
+    resp="$(curl -fsS --max-time 30 -X POST "$FOYER_URL/api/enroll" -H 'Content-Type: application/json' --data "$body")" || {
+      echo "Enrollment was refused: the code is unknown, already used, or older than 15 minutes. Generate a new one on the Displays page." >&2; exit 1
+    }
+    DISPLAY_ID="$(echo "$resp" | jq -r '.displayId // empty')"
+    DEVICE_ID="$(echo "$resp" | jq -r '.deviceId // empty')"
+    DISPLAY_NAME="$(echo "$resp" | jq -r '.displayName // empty')"
+    tok="$(echo "$resp" | jq -r '.agentToken // empty')"
+    key="$(echo "$resp" | jq -r '.playerKey // empty')"
+    pub="$(echo "$resp" | jq -r '.releasePublicKey // empty')"
+    if [[ -z "$DISPLAY_ID" || -z "$DEVICE_ID" || -z "$tok" || -z "$key" ]]; then
+      echo "Enrollment reply was incomplete." >&2; exit 1
+    fi
+    ( umask 077; printf '%s\n' "$tok" > "$ETC/agent.token" )
+    # The kiosk launcher runs as the desktop user and needs the player key.
+    printf '%s\n' "$key" > "$ETC/player.key"; chown "root:$KIOSK_USER" "$ETC/player.key"; chmod 0640 "$ETC/player.key"
+    [[ -n "$pub" ]] && printf '%s' "$pub" > "$ETC/release.pub"
+    unset tok key resp body
+    echo "Enrolled as device $DEVICE_ID for \"$DISPLAY_NAME\"."
+  fi
+  say "Writing $ETC/foyer.env"
+  cat > "$ETC/foyer.env" <<ENV
+# Written by install.sh at enrollment. Identity only; device settings live in local.env.
 FOYER_URL=$FOYER_URL
 FOYER_DISPLAY_ID=$DISPLAY_ID
-FOYER_ROTATE=$ROTATE
+FOYER_DEVICE_ID=$DEVICE_ID
 FOYER_USER=$KIOSK_USER
 FOYER_CHROMIUM=$CHROMIUM_BIN
-EOF
-chmod 0644 /etc/foyer/foyer.env
+ENV
+  chmod 0644 "$ETC/foyer.env"
+  # local.env: settings that must survive every update. Created once; later
+  # changes come from the agent (rotate command) or by hand.
+  if [[ ! -f "$ETC/local.env" ]]; then
+    cat > "$ETC/local.env" <<ENV
+# Device settings. Never rewritten by updates; edit and reboot to change.
+FOYER_ROTATE=${ROTATE:-90}
+ENV
+  elif [[ -n "$ROTATE" ]]; then
+    if grep -q '^FOYER_ROTATE=' "$ETC/local.env"; then sed -i "s|^FOYER_ROTATE=.*|FOYER_ROTATE=$ROTATE|" "$ETC/local.env"; else echo "FOYER_ROTATE=$ROTATE" >> "$ETC/local.env"; fi
+  fi
+  chmod 0644 "$ETC/local.env"
+else
+  # Keep the recorded Chromium path fresh on --agent-only (a distro upgrade can move it).
+  if [[ -f "$ETC/foyer.env" ]] && ! grep -q "^FOYER_CHROMIUM=$CHROMIUM_BIN$" "$ETC/foyer.env"; then
+    sed -i "s|^FOYER_CHROMIUM=.*|FOYER_CHROMIUM=$CHROMIUM_BIN|" "$ETC/foyer.env"
+  fi
+fi
 
-if [[ -n "$NEW_HOSTNAME" ]]; then
+if [[ -n "$NEW_HOSTNAME" && $AGENT_ONLY -eq 0 ]]; then
   say "Setting hostname to $NEW_HOSTNAME"
   hostnamectl set-hostname "$NEW_HOSTNAME" || true
   sed -i "s/127.0.1.1.*/127.0.1.1\t$NEW_HOSTNAME/" /etc/hosts || true
 fi
 
 # ── 3. Kiosk launcher ────────────────────────────────────────────────────────
-if [[ $AGENT_ONLY -eq 0 ]]; then
 say "Installing kiosk launcher"
 cat > /usr/local/bin/foyer-kiosk.sh <<'EOF'
 #!/usr/bin/env bash
@@ -140,7 +206,14 @@ cat > /usr/local/bin/foyer-kiosk.sh <<'EOF'
 # crash, or the agent killing it for a "reload"), it comes straight back.
 set -u
 source /etc/foyer/foyer.env
+[[ -f /etc/foyer/local.env ]] && source /etc/foyer/local.env
+# Enrolled devices load the keyed URL (the page strips the key from the
+# address bar at once); the key is low privilege and device-specific.
 URL="$FOYER_URL/display/$FOYER_DISPLAY_ID"
+if [[ -r /etc/foyer/player.key ]]; then
+  PK="$(tr -d '[:space:]' < /etc/foyer/player.key)"
+  [[ -n "$PK" ]] && URL="$FOYER_URL/display/$FOYER_DISPLAY_ID/k/$PK"
+fi
 LOG=/tmp/foyer-kiosk.log
 
 rotate() {
@@ -207,6 +280,7 @@ done
 EOF
 chmod 0755 /usr/local/bin/foyer-kiosk.sh
 
+if [[ $AGENT_ONLY -eq 0 ]]; then
 say "Hooking into the session autostart"
 # labwc (default compositor on current Raspberry Pi OS)
 as_user mkdir -p "$KIOSK_HOME/.config/labwc"
@@ -292,10 +366,15 @@ fi # AGENT_ONLY
 
 # ── 4. Agent ─────────────────────────────────────────────────────────────────
 say "Installing the Foyer agent"
-if ! curl -fsSL "$FOYER_URL/pi/foyer-agent.sh" -o /usr/local/bin/foyer-agent.sh; then
-  echo "Could not download $FOYER_URL/pi/foyer-agent.sh" >&2; exit 1
+install -d -m 0750 /var/lib/foyer
+if [[ $AGENT_ONLY -eq 1 && -x /usr/local/bin/foyer-agent.sh ]]; then
+  : # the agent's verified update already put the new script in place
+else
+  if ! curl -fsSL "$FOYER_URL/pi/foyer-agent.sh" -o /usr/local/bin/foyer-agent.sh.new; then
+    echo "Could not download $FOYER_URL/pi/foyer-agent.sh" >&2; exit 1
+  fi
+  chmod 0755 /usr/local/bin/foyer-agent.sh.new && mv -f /usr/local/bin/foyer-agent.sh.new /usr/local/bin/foyer-agent.sh
 fi
-chmod 0755 /usr/local/bin/foyer-agent.sh
 
 cat > /etc/systemd/system/foyer-agent.service <<'EOF'
 [Unit]
@@ -325,16 +404,49 @@ EOF
 systemctl daemon-reload
 systemctl enable --now foyer-agent.timer >/dev/null
 
-say "Checking in for the first time"
-if /usr/local/bin/foyer-agent.sh; then
-  echo "The display should now show as a Raspberry Pi in the Foyer admin."
-else
-  echo "First check-in failed — check the URL and display id in /etc/foyer/foyer.env." >&2
+if [[ $AGENT_ONLY -eq 0 ]]; then
+  say "Checking in for the first time"
+  if /usr/local/bin/foyer-agent.sh; then
+    echo "The display should now show as a Raspberry Pi in the Foyer admin."
+  else
+    echo "First check-in failed — check the URL and display id in /etc/foyer/foyer.env." >&2
+  fi
+fi
+
+# ── 5. Tailscale (optional) ──────────────────────────────────────────────────
+if [[ $TAILSCALE -eq 1 ]]; then
+  say "Joining Tailscale"
+  if ! command -v tailscale >/dev/null; then
+    curl -fsSL https://tailscale.com/install.sh | sh >/dev/null 2>&1 || { echo "Tailscale install failed; skipping." >&2; TAILSCALE=0; }
+  fi
+  if [[ $TAILSCALE -eq 1 ]]; then
+    TS_KEY=""
+    if [[ -n "$TAILSCALE_KEY_FILE" ]]; then
+      TS_KEY="$(tr -d '[:space:]' < "$TAILSCALE_KEY_FILE")"
+    elif [[ -r /dev/tty ]]; then
+      printf 'Tailscale auth key (single-use, tagged tag:foyer-signage; input hidden): ' > /dev/tty
+      IFS= read -rs TS_KEY < /dev/tty; echo > /dev/tty
+    fi
+    if [[ -n "$TS_KEY" ]]; then
+      # The key goes to tailscale through a root-only file, never on its
+      # command line. --ssh lets you reach the Pi through Tailscale SSH
+      # under your ACLs; no DNS override.
+      TS_FILE="$(mktemp -p /dev/shm foyer-ts.XXXXXX 2>/dev/null || mktemp)"; chmod 0600 "$TS_FILE"; printf '%s' "$TS_KEY" > "$TS_FILE"; unset TS_KEY
+      if tailscale up --auth-key="file:$TS_FILE" --advertise-tags=tag:foyer-signage --ssh --accept-dns=false >/dev/null 2>&1; then
+        echo "Tailscale: $(tailscale ip -4 2>/dev/null | head -1)"
+      else
+        echo "tailscale up failed (is the key single-use and allowed for tag:foyer-signage?)." >&2
+      fi
+      rm -f "$TS_FILE"
+    else
+      echo "No Tailscale key given; skipping." >&2
+    fi
+  fi
 fi
 
 say "Done"
 echo "Kiosk URL: $FOYER_URL/display/$DISPLAY_ID"
-echo "Rotation:  $ROTATE°   User: $KIOSK_USER   Edition: $EDITION"
+echo "Rotation:  $(grep "^FOYER_ROTATE=" "$ETC/local.env" 2>/dev/null | cut -d= -f2)°   User: $KIOSK_USER   Edition: $EDITION"
 echo "Logs:      /tmp/foyer-kiosk.log (kiosk), journalctl -u foyer-agent (agent)"
 if [[ $DO_REBOOT -eq 1 ]]; then
   echo "Rebooting…"; sleep 2; systemctl reboot

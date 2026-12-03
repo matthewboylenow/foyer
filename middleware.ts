@@ -38,7 +38,12 @@ export default auth((req: NextRequest & { auth: unknown }) => {
       !pathname.startsWith('/api/health') &&
       // Token-authenticated, server-to-server (see their route files).
       !pathname.startsWith('/api/mcp') &&
-      !pathname.startsWith('/api/ingest');
+      !pathname.startsWith('/api/ingest') &&
+      // Device routes: bearer agent token, one-time enrollment code, and
+      // the signed (public) release manifest.
+      !pathname.startsWith('/api/agent') &&
+      !pathname.startsWith('/api/enroll') &&
+      !pathname.startsWith('/api/pi');
 
     if ((isAdminRoute || isProtectedApi) && !(req as { auth: unknown }).auth) {
       const url = new URL('/login', req.url);

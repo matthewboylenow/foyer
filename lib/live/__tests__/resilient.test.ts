@@ -19,6 +19,8 @@ function flaky(clock: () => number) {
     hgetallMany: (ks) => guard(() => inner.hgetallMany(ks)),
     beat: (r) => guard(() => inner.beat(r)),
     checkin: (r) => guard(() => inner.checkin(r)),
+    listAppend: (k, v, m, t) => guard(() => inner.listAppend(k, v, m, t)),
+    listAll: (k) => guard(() => inner.listAll(k)),
   };
   async function guard<T>(f: () => Promise<T>): Promise<T> {
     state.calls++;

@@ -93,7 +93,15 @@ move). Do not add billing, registration or plan logic.
   name and never deletes slides.
 - Secrets only in Vercel env; never in code, logs, tests or docs.
 - Server-to-server routes (`/api/mcp`, `/api/ingest`, `/api/cron`,
-  `/api/health`) are exempt from the session gate in `middleware.ts` and
-  carry their own auth or none by design. Say which in the route comment.
+  `/api/health`, `/api/agent/*`, `/api/enroll`, `/api/pi/*`) are exempt
+  from the session gate in `middleware.ts` and carry their own auth or
+  none by design. Say which in the route comment.
+- Device credentials are derived, never stored (`lib/devices/keys.ts`).
+  The agent token goes only in an Authorization header; the player key
+  may sit in a kiosk URL because it can do nothing but heartbeat. Pi
+  software is installed only from a signed release manifest; never add an
+  unsigned download path to the agent. Anything a device must keep across
+  updates goes in `/etc/foyer/local.env`, which the installer never
+  rewrites on `--agent-only`.
 - Routes under `app/display/*` and `app/api/display/*` are public (the TVs
   have no session). Treat their inputs as hostile.

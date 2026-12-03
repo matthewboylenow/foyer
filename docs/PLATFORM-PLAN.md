@@ -464,6 +464,8 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
+Status (2026-12-03): PR 1 merged and in production; PR 2 open.
+
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
   (only `release` deploys); `lib/live` with Upstash, memory and Neon

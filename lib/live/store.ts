@@ -28,6 +28,8 @@ export interface BeatRequest {
   slideId: string | null;
   /** JSON, already serialised, or null to leave the stored one. */
   viewport: string | null;
+  /** The enrolled device behind this beat (player key), or null. */
+  deviceId: string | null;
   /** Beats closer together than this are refused (rate limit without a counter). */
   minIntervalMs: number;
   /** The hash expires this long after the beat (so a display that is gone stops leaving a hash behind). */
@@ -59,6 +61,8 @@ export interface CheckinResult {
   first: boolean;
   command: string | null;
   gets: (string | null)[];
+  /** The hash before this check-in (null on first contact). */
+  prev: Fields | null;
 }
 
 export interface LiveStore {
@@ -79,6 +83,9 @@ export interface LiveStore {
   incr(key: string, ttlSec: number): Promise<number>;
   beat(req: BeatRequest): Promise<BeatResult>;
   checkin(req: CheckinRequest): Promise<CheckinResult>;
+  /** Append to a list, keeping at most `max` newest entries; sets the TTL. Atomic on Redis. */
+  listAppend(key: string, value: string, max: number, ttlSec: number): Promise<void>;
+  listAll(key: string): Promise<string[]>;
 }
 
 /** The field updates a beat applies, shared by the non-Lua stores. */
@@ -88,6 +95,7 @@ export function beatFields(prev: Fields | null, req: BeatRequest): Fields {
   const slideChanged = !!req.slideId && req.slideId !== prev?.slideId;
   if (slideChanged || !prev?.slideSince) fields.slideSince = String(req.now);
   if (req.viewport) fields.viewport = req.viewport;
+  if (req.deviceId) fields.deviceId = req.deviceId;
   return fields;
 }
 
@@ -162,11 +170,20 @@ export class MemoryStore implements LiveStore {
   async checkin(req: CheckinRequest): Promise<CheckinResult> {
     const prev = await this.hgetall(req.agentKey);
     const gets = await this.mget(req.getKeys);
-    if (beatLimited(prev ? { lastBeat: prev.lastSeen } : null, { ...req, liveKey: '', reloadKey: '', slideId: null, viewport: null })) {
-      return { limited: true, first: false, command: null, gets };
+    if (beatLimited(prev ? { lastBeat: prev.lastSeen } : null, { ...req, liveKey: '', reloadKey: '', slideId: null, viewport: null, deviceId: null })) {
+      return { limited: true, first: false, command: null, gets, prev };
     }
     await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
     const command = await this.getdel(req.cmdKey);
-    return { limited: false, first: !prev, command, gets };
+    return { limited: false, first: !prev, command, gets, prev };
+  }
+  private lists = new Map<string, { v: string[]; exp: number | null }>();
+  async listAppend(key: string, value: string, max: number, ttlSec: number) {
+    const cur = this.alive(this.lists, key);
+    const v = [...(cur?.v ?? []), value].slice(-max);
+    this.lists.set(key, { v, exp: this.clock() + ttlSec * 1000 });
+  }
+  async listAll(key: string) {
+    return [...(this.alive(this.lists, key)?.v ?? [])];
   }
 }

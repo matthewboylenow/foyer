@@ -120,6 +120,32 @@ export const displayEvents = pgTable('display_events', {
   meta: jsonb('meta').$type<Record<string, unknown>>().default({}),
 }, (t) => [index('display_events_display_at_idx').on(t.displayId, t.at)]);
 
+/**
+ * A physical player: a Raspberry Pi (enrolled with a one-time code, holds
+ * an agent token) or a browser device (OptiSigns, Fire TV, a laptop) that
+ * identifies itself with a player key. Several devices can point at one
+ * display; each keeps its own identity, credentials and config. Credentials
+ * are derived from the device id and keyVersion with a server secret
+ * (lib/devices/keys.ts), so nothing secret is stored here.
+ */
+export const devices = pgTable('devices', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id),
+  displayId: uuid('display_id').notNull().references(() => displays.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  kind: text('kind').$type<DeviceKind>().default('pi').notNull(),
+  hostname: text('hostname'),
+  /** Bumping this rotates both the player key and the agent token. The
+   *  previous version is accepted for KEY_GRACE_DAYS. */
+  keyVersion: integer('key_version').default(1).notNull(),
+  keyRotatedAt: timestamp('key_rotated_at', { withTimezone: true }),
+  config: jsonb('config').$type<DeviceConfig>().default({}).notNull(),
+  agentVersion: text('agent_version'),
+  enrolledAt: timestamp('enrolled_at', { withTimezone: true }).defaultNow().notNull(),
+  enrolledBy: text('enrolled_by'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [index('devices_display_idx').on(t.displayId), index('devices_tenant_idx').on(t.tenantId)]);
+
 export const media = pgTable('media', {
   id: uuid('id').primaryKey().defaultRandom(),
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id),
@@ -544,17 +570,45 @@ export type AgentInfo = {
   /** Raw `vcgencmd get_throttled` value (hex string). Non-zero means the
    *  Pi has seen under-voltage or thermal throttling since boot. */
   throttled?: string;
+  /** Agent v2 adds: */
+  linkType?: 'ethernet' | 'wifi' | 'other';
+  ssid?: string;
+  signalDbm?: number;
+  tailscaleIp?: string;
+  rotation?: number;
+  resolution?: string;
+  chromiumVersion?: string;
+  /** Round-trip to the gateway and to Foyer, and packet loss, from five pings. */
+  gatewayMs?: number;
+  foyerMs?: number;
+  lossPct?: number;
+  /** Whether the device holds an agent token (v2) or still uses the display id (v1). */
+  enrolled?: boolean;
+  /** Set by the server: the public address the check-in came from. */
+  remoteIp?: string;
 };
+
+/** Per-device settings that must survive software updates (kept in
+ *  Neon and mirrored to /etc/foyer/local.env on the Pi). */
+export type DeviceConfig = {
+  rotation?: 0 | 90 | 180 | 270;
+  maintenance?: boolean;
+  cec?: { enabled: boolean; on?: string; off?: string };
+  localMedia?: boolean;
+};
+
+export type DeviceKind = 'pi' | 'browser';
 
 export type DisplayHardware = 'pi' | 'optisigns' | 'browser';
 export type SlidePin = 'start' | 'end';
-export type AgentCommand = 'reboot' | 'reload' | 'screenshot' | 'update';
+export type AgentCommand = 'reboot' | 'reload' | 'screenshot' | 'update' | 'rotate' | 'enroll';
 
 // Inferred row types for use throughout the app
 export type Tenant = typeof tenants.$inferSelect;
 export type Display = typeof displays.$inferSelect;
 export type DisplayEvent = typeof displayEvents.$inferSelect;
 export type PlaylistSnapshot = typeof playlistSnapshots.$inferSelect;
+export type Device = typeof devices.$inferSelect;
 export type Media = typeof media.$inferSelect;
 export type Settings = typeof settings.$inferSelect;
 export type Slide = typeof slides.$inferSelect;

@@ -4,6 +4,7 @@ import { displays } from '@/lib/db/schema';
 import { resolveOutage, computePlaylistVersion, getDisplayCached } from '@/lib/fleet';
 import { liveDegraded } from '@/lib/live';
 import { heartbeat } from '@/lib/live/state';
+import { authenticateDevice } from '@/lib/devices/auth';
 import type { DisplayViewport } from '@/lib/db/schema';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -58,9 +59,21 @@ export async function POST(
   }
   const scope = { tenantId: display.tenantId, id: displayId };
 
+  // Optional player key (enrolled devices): identifies which physical
+  // device is beating. A bad key is refused outright; no key is the legacy
+  // path for devices that cannot hold one.
+  let deviceId: string | null = null;
+  const playerKey = req.headers.get('x-foyer-player');
+  if (playerKey) {
+    const a = await authenticateDevice('player', playerKey);
+    if ('error' in a) return Response.json({ error: 'Player key not accepted', code: a.error }, { status: 403, headers: NO_STORE });
+    if (a.device.displayId !== displayId) return Response.json({ error: 'Player key is for another display' }, { status: 403, headers: NO_STORE });
+    deviceId = a.device.id;
+  }
+
   let r;
   try {
-    r = await heartbeat(scope, { slideId, viewport }, display, now);
+    r = await heartbeat(scope, { slideId, viewport, deviceId }, display, now);
   } catch (err) {
     // Store unreachable and the breaker not yet open: answer softly so the
     // player keeps its playlist and tries again next minute.

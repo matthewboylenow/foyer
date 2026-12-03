@@ -383,7 +383,7 @@ export async function pruneLoadEvents(now = new Date()): Promise<number> {
 
 // ─── Commands ────────────────────────────────────────────────────────────────
 
-export const AGENT_COMMANDS: AgentCommand[] = ['reboot', 'reload', 'screenshot', 'update'];
+export const AGENT_COMMANDS: AgentCommand[] = ['reboot', 'reload', 'screenshot', 'update', 'rotate', 'enroll'];
 
 export function isAgentCommand(value: unknown): value is AgentCommand {
   return typeof value === 'string' && (AGENT_COMMANDS as string[]).includes(value);

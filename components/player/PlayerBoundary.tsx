@@ -2,6 +2,7 @@
 
 import { Component, type ReactNode } from 'react';
 import { reportError } from '@/lib/reportError';
+import { reloadPlayer } from '@/lib/player-reload';
 
 interface Props {
   displayId: string;
@@ -43,7 +44,7 @@ export class PlayerBoundary extends Component<Props, State> {
       context: { componentStack: info.componentStack ?? null, crashesLast10Min: crashes },
     });
     const wait = Math.min(RELOAD_AFTER_MS * 2 ** Math.max(0, crashes - 1), 10 * 60_000);
-    this.timer = setTimeout(() => window.location.reload(), wait);
+    this.timer = setTimeout(() => reloadPlayer(), wait);
   }
 
   componentWillUnmount() {

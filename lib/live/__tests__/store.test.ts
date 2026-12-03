@@ -22,6 +22,8 @@ import {
   clearOfflineFlag,
   cached,
   uncache,
+  setLegacyEnrollCode,
+  takeLegacyEnrollCode,
 } from '../state';
 
 let t = 1_700_000_000_000;
@@ -183,6 +185,19 @@ describe('live state helpers', () => {
     expect(await getOfflineFlag(scope)).toBeNull();
   });
 
+  it('legacy enrollment hand-over is bound to the device and needs agent v2', async () => {
+    await setLegacyEnrollCode(scope, { code: 'ABCD-EFGH', hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', remoteIp: '203.0.113.9' });
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '1.0.0' })).toBeNull();
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'other', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '203.0.113.9' })).toBeNull();
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '198.51.100.1' })).toBeNull();
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '203.0.113.9' })).toBe('ABCD-EFGH');
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '203.0.113.9' })).toBeNull();
+    t += 3 * 60_000 + 1;
+    await setLegacyEnrollCode(scope, { code: 'ZZZZ-ZZZZ', hostname: null, model: null, remoteIp: null });
+    t += 3 * 60_000 + 1;
+    expect(await takeLegacyEnrollCode(scope, { agentVersion: '2.0.0' })).toBeNull();
+  });
+
   it('cached computes once per TTL and uncache drops it', async () => {
     let n = 0;
     const compute = async () => ++n;
@@ -198,7 +213,7 @@ describe('live state helpers', () => {
     expect(await rateLimit('x', 2, 60)).toBe(true);
     expect(await rateLimit('x', 2, 60)).toBe(false);
     const down = async () => { throw new Error('down'); };
-    setLiveStore({ name: 'broken', get: down, mget: down, set: down, del: down, getdel: down, hset: down, hgetall: down, hgetallMany: down, incr: down, beat: down, checkin: down });
+    setLiveStore({ name: 'broken', get: down, mget: down, set: down, del: down, getdel: down, hset: down, hgetall: down, hgetallMany: down, incr: down, beat: down, checkin: down, listAppend: down, listAll: down });
     expect(await rateLimit('x', 2, 60)).toBe(true);
   });
 });

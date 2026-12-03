@@ -47,7 +47,14 @@ export class NeonKvStore implements LiveStore {
   private lastWrite = new Map<string, number>();
   constructor(private budgetMs = WRITE_BUDGET_MS, private clock: () => number = Date.now) {}
 
+  /** Only the per-minute hashes (liveness, vitals) are budgeted; command
+   *  state and other rare writes must always land. */
+  private budgeted(key: string): boolean {
+    return key.endsWith(':live') || key.endsWith(':agent');
+  }
+
   private allowed(key: string): boolean {
+    if (!this.budgeted(key)) return true;
     const now = this.clock();
     const last = this.lastWrite.get(key);
     if (last !== undefined && now - last < this.budgetMs) return false;
@@ -145,9 +152,24 @@ export class NeonKvStore implements LiveStore {
     const prev = await this.hgetall(req.agentKey);
     const gets = await this.mget(req.getKeys);
     const last = Number(prev?.lastSeen);
-    if (Number.isFinite(last) && req.now - last < req.minIntervalMs) return { limited: true, first: false, command: null, gets };
+    if (Number.isFinite(last) && req.now - last < req.minIntervalMs) return { limited: true, first: false, command: null, gets, prev };
     await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
     const command = await this.getdel(req.cmdKey);
-    return { limited: false, first: !prev, command, gets };
+    return { limited: false, first: !prev, command, gets, prev };
+  }
+  async listAppend(key: string, value: string, max: number, ttlSec: number) {
+    const cur = await this.listAll(key);
+    const next = [...cur, value].slice(-max);
+    await this.set(key, JSON.stringify(next), ttlSec);
+  }
+  async listAll(key: string) {
+    const raw = await this.get(key);
+    if (!raw) return [];
+    try {
+      const v = JSON.parse(raw) as unknown;
+      return Array.isArray(v) ? v.map(String) : [];
+    } catch {
+      return [];
+    }
   }
 }

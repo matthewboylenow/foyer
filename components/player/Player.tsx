@@ -9,6 +9,7 @@ import { FitCanvas } from './FitCanvas';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
+import { reloadPlayer } from '@/lib/player-reload';
 import type { SlideOrientation } from '@/lib/db/schema';
 
 type PlayerSlide = {
@@ -107,9 +108,11 @@ const FALLBACK_SLIDE: PlayerSlide = {
 
 interface PlayerProps {
   displayId: string;
+  /** Enrolled device's player key (from the kiosk URL); sent on heartbeats. */
+  playerKey?: string | null;
 }
 
-export function Player({ displayId }: PlayerProps) {
+export function Player({ displayId, playerKey = null }: PlayerProps) {
   const [orientation, setOrientation] = useState<SlideOrientation>('portrait');
   const [slides, setSlides] = useState<PlayerSlide[]>([]);
   const [pool, setPool] = useState<PlayerSlide[]>([]);
@@ -309,7 +312,7 @@ export function Player({ displayId }: PlayerProps) {
         slideId: current.id,
         context: { templateType: current.templateType, expectedMs: expected },
       });
-      window.location.reload();
+      reloadPlayer();
     }, expected);
     return () => clearTimeout(watchdog);
   }, [currentIndex, pool, displayId]);
@@ -320,7 +323,7 @@ export function Player({ displayId }: PlayerProps) {
       const now = new Date();
       const ny = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
       if (ny.getHours() === 3 && ny.getMinutes() === 0) {
-        window.location.reload();
+        reloadPlayer();
       }
     }, 60_000);
     return () => clearInterval(interval);
@@ -341,7 +344,7 @@ export function Player({ displayId }: PlayerProps) {
       try {
         const res = await fetch(`/api/display/${displayId}/heartbeat`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...(playerKey ? { 'X-Foyer-Player': playerKey } : {}) },
           body: JSON.stringify({
             slideId: currentSlideIdRef.current,
             viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 },
@@ -352,7 +355,7 @@ export function Player({ displayId }: PlayerProps) {
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as { version?: string | null; reload?: boolean };
         if (data.reload) {
-          window.location.reload();
+          reloadPlayer();
           return;
         }
         if (data.version && data.version !== versionRef.current) {
@@ -387,7 +390,7 @@ export function Player({ displayId }: PlayerProps) {
       cancelled = true;
       clearInterval(ping);
     };
-  }, [ready, displayId, refetch]);
+  }, [ready, displayId, refetch, playerKey]);
 
   const handleSlideDone = useCallback(() => {
     setCurrentIndex((prev) => {

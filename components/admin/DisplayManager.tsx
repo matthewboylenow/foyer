@@ -35,7 +35,7 @@ import { PiSetupDialog } from './PiSetupDialog';
 import { decodeThrottled, formatDuration } from '@/lib/monitoring';
 import type { AgentCommand, Display, DisplayEvent, DisplayViewport, SlideContent, SlideOrientation } from '@/lib/db/schema';
 import { CANVAS } from '@/components/player/FitCanvas';
-import type { DisplayStatusPayload } from '@/app/api/displays/status/route';
+import type { DeviceStatus, DisplayStatusPayload } from '@/app/api/displays/status/route';
 
 const TEMPLATE_LABELS: Record<string, string> = Object.fromEntries(
   Object.entries(templates).map(([k, v]) => [k, v.label]),
@@ -216,12 +216,71 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
     }
   }
 
+  async function sendDeviceCommand(deviceId: string, command: AgentCommand, args?: Record<string, string>) {
+    const labels: Partial<Record<AgentCommand, string>> = {
+      reboot: 'Reboot queued',
+      reload: 'Reload queued',
+      screenshot: 'Screenshot queued',
+      update: 'Signed update queued',
+      rotate: 'Rotation queued',
+    };
+    if (command === 'reboot' && !confirm('Reboot this Raspberry Pi? The screen goes dark for about a minute.')) return;
+    try {
+      const res = await fetch(`/api/devices/${deviceId}/command`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, args }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success(`${labels[command] ?? 'Command queued'} — the device acknowledges each step below`);
+    } catch {
+      toast.error("Couldn't send that command");
+    }
+  }
+
+  async function rotateDevice(deviceId: string) {
+    try {
+      const res = await fetch(`/api/devices/${deviceId}/rotate`, { method: 'POST' });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success('New credentials queued — the device re-enrols on its next check-in; the old ones work for 7 days');
+    } catch {
+      toast.error("Couldn't rotate credentials");
+    }
+  }
+
+  async function revokeDevice(deviceId: string, name: string) {
+    if (!confirm(`Revoke "${name}"? Its credentials stop working immediately. Re-enrol it to bring it back.`)) return;
+    try {
+      const res = await fetch(`/api/devices/${deviceId}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success('Device revoked');
+    } catch {
+      toast.error("Couldn't revoke the device");
+    }
+  }
+
+  async function enrollExisting(displayId: string) {
+    try {
+      const res = await fetch(`/api/displays/${displayId}/enroll-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ viaAgent: true }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success('Enrollment code handed to the Pi — it enrols on its next check-in (update the agent first if it is still v1)');
+    } catch {
+      toast.error("Couldn't start enrollment");
+    }
+  }
+
   async function sendCommand(id: string, command: AgentCommand) {
     const labels: Record<AgentCommand, string> = {
       reboot: 'Reboot queued — the Pi picks it up within a minute',
       reload: 'Reload queued — the player picks it up within a minute',
       screenshot: 'Screenshot queued — check back in a minute',
       update: 'Agent update queued',
+      rotate: 'Rotation change queued',
+      enroll: 'Enrollment queued — the Pi enrols itself within a minute',
     };
     if (command === 'reboot' && !confirm('Reboot this Raspberry Pi? The screen goes dark for about a minute.')) {
       return;
@@ -265,6 +324,10 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
           onDelete={deleteDisplay}
           onChangeOrientation={changeOrientation}
           onCommand={sendCommand}
+          onDeviceCommand={sendDeviceCommand}
+          onDeviceRotate={rotateDevice}
+          onDeviceRevoke={revokeDevice}
+          onEnrollExisting={enrollExisting}
           onSetHardware={setHardware}
         />
       ))}
@@ -367,6 +430,10 @@ function DisplayCard({
   onDelete,
   onChangeOrientation,
   onCommand,
+  onDeviceCommand,
+  onDeviceRotate,
+  onDeviceRevoke,
+  onEnrollExisting,
   onSetHardware,
 }: {
   display: Display;
@@ -377,6 +444,10 @@ function DisplayCard({
   onDelete: (id: string) => void;
   onChangeOrientation: (id: string, next: SlideOrientation) => void;
   onCommand: (id: string, command: AgentCommand) => void;
+  onDeviceCommand: (deviceId: string, command: AgentCommand, args?: Record<string, string>) => void;
+  onDeviceRotate: (deviceId: string) => void;
+  onDeviceRevoke: (deviceId: string, name: string) => void;
+  onEnrollExisting: (displayId: string) => void;
   onSetHardware: (id: string, hardware: 'optisigns' | 'browser') => void;
 }) {
   const [piOpen, setPiOpen] = useState(false);
@@ -695,6 +766,20 @@ function DisplayCard({
                   </button>
                 </>
               )}
+              {isPi && (status?.devices.length ?? 0) === 0 && (
+                Number((info?.agentVersion ?? '0').split('.')[0]) >= 2 ? (
+                  <button
+                    type="button"
+                    onClick={() => onEnrollExisting(d.id)}
+                    className="text-xs text-rust hover:underline block"
+                    title="Hands a one-time code to the Pi over its next check-in; it enrols itself and moves to token authentication."
+                  >
+                    Enrol this Pi (no hands needed)
+                  </button>
+                ) : (
+                  <span className="text-xs text-navy/45 block">Update the Pi agent to v2, then enrol it here</span>
+                )
+              )}
             </Fact>
             <Fact label="Uptime">
               <span className="text-navy font-mono">
@@ -706,6 +791,10 @@ function DisplayCard({
               </span>
             </Fact>
           </div>
+
+          {status?.devices && status.devices.length > 0 && (
+            <DeviceList devices={status.devices} now={now} onCommand={onDeviceCommand} onRotate={onDeviceRotate} onRevoke={onDeviceRevoke} />
+          )}
 
           {/* History strip */}
           <div className="mt-4">
@@ -747,6 +836,7 @@ function DisplayCard({
       </div>
 
       <PiSetupDialog
+        reportedRotation={info?.rotation ?? status?.devices?.find((dv) => dv.info?.rotation !== undefined)?.info?.rotation ?? null}
         open={piOpen}
         onOpenChange={setPiOpen}
         display={{ id: d.id, name: d.name, orientation }}
@@ -826,5 +916,126 @@ function EventList({ events, now }: { events: DisplayEvent[]; now: number }) {
         );
       })}
     </ul>
+  );
+}
+
+
+const COMMAND_STATE_LABEL: Record<string, string> = {
+  queued: 'queued',
+  delivered: 'delivered',
+  received: 'received by the Pi',
+  running: 'running',
+  done: 'done',
+  failed: 'failed',
+  expired: 'expired (not picked up)',
+  superseded: 'replaced',
+};
+
+/** Enrolled devices on a display: liveness, vitals and the command timeline. */
+function DeviceList({
+  devices,
+  now,
+  onCommand,
+  onRotate,
+  onRevoke,
+}: {
+  devices: DeviceStatus[];
+  now: number;
+  onCommand: (deviceId: string, command: AgentCommand, args?: Record<string, string>) => void;
+  onRotate: (deviceId: string) => void;
+  onRevoke: (deviceId: string, name: string) => void;
+}) {
+  return (
+    <div className="mt-4 border-t border-navy/10 pt-3 space-y-3">
+      {devices.map((dv) => {
+        const info = dv.info;
+        const online = dv.status === 'online';
+        const last = dv.commands[0];
+        return (
+          <div key={dv.id} className="text-sm">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={`size-2 rounded-full shrink-0 ${online ? 'bg-emerald-500' : 'bg-rust'}`} />
+                <span className="font-medium text-navy truncate">{dv.name}</span>
+                <span className="text-xs text-navy/50">
+                  {dv.kind === 'pi' ? 'Raspberry Pi' : 'browser'}
+                  {dv.hostname ? ` · ${dv.hostname}` : ''}
+                  {dv.agentVersion ? ` · agent ${dv.agentVersion}` : ''}
+                  {` · keys v${dv.keyVersion}`}
+                  {' · '}
+                  {dv.lastSeenAt ? `seen ${ago(dv.lastSeenAt, now)}` : 'never seen'}
+                </span>
+              </div>
+              {dv.kind === 'pi' && (
+                <div className="flex items-center gap-1">
+                  <Button variant="outline" size="sm" onClick={() => onCommand(dv.id, 'reload')} title="Restart Chromium">
+                    Reload
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => onCommand(dv.id, 'screenshot')} disabled={!online}>
+                    Screenshot
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => onCommand(dv.id, 'reboot')} disabled={!online}>
+                    Reboot
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => onCommand(dv.id, 'update')} disabled={!online} title="Verified, signed update">
+                    Update
+                  </Button>
+                  <select
+                    className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) onCommand(dv.id, 'rotate', { degrees: e.target.value });
+                      e.target.value = '';
+                    }}
+                    title="Rotate the screen; kept on the device across updates"
+                  >
+                    <option value="">Rotate…</option>
+                    <option value="0">0° landscape</option>
+                    <option value="90">90°</option>
+                    <option value="180">180°</option>
+                    <option value="270">270°</option>
+                  </select>
+                  <Button variant="ghost" size="sm" onClick={() => onRotate(dv.id)} disabled={!online} title="Issue new credentials over the device's own channel (key version +1)">
+                    Rotate keys
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => onRevoke(dv.id, dv.name)} title="Revoke this device's credentials now" className="text-rust">
+                    Revoke
+                  </Button>
+                </div>
+              )}
+            </div>
+            {info && (
+              <div className="text-xs text-navy/55 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
+                {info.linkType && (
+                  <span>
+                    {info.linkType === 'ethernet' ? 'Ethernet' : info.linkType === 'wifi' ? `Wi-Fi${info.ssid ? ` ${info.ssid}` : ''}${info.signalDbm !== undefined ? ` ${info.signalDbm} dBm` : ''}` : 'network'}
+                    {info.lossPct !== undefined && info.lossPct > 0 ? ` · ${info.lossPct}% loss` : ''}
+                    {info.gatewayMs !== undefined ? ` · ${Math.round(info.gatewayMs)} ms gateway` : ''}
+                    {info.foyerMs !== undefined ? ` · ${Math.round(info.foyerMs)} ms to Foyer` : ''}
+                  </span>
+                )}
+                {info.ip && <span className="font-mono">{info.ip}</span>}
+                {info.tailscaleIp && <span className="font-mono">ts {info.tailscaleIp}</span>}
+                {info.cpuTempC !== undefined && <span className={info.cpuTempC >= 75 ? 'text-rust' : ''}>{info.cpuTempC.toFixed(0)}°C</span>}
+                {info.diskUsedPct !== undefined && <span>disk {info.diskUsedPct}%</span>}
+                {info.uptimeSec !== undefined && <span>up {formatDuration(info.uptimeSec)}</span>}
+                {info.rotation !== undefined && <span>rotation {info.rotation}°</span>}
+                {info.resolution && <span>{info.resolution}</span>}
+                {info.chromiumVersion && <span>Chromium {info.chromiumVersion}</span>}
+                {info.chromiumRunning === false && <span className="text-rust">Chromium not running</span>}
+              </div>
+            )}
+            {last && (
+              <div className="text-xs mt-1 text-navy/60">
+                Last command: <span className="text-navy">{last.type}</span> {COMMAND_STATE_LABEL[last.state] ?? last.state}
+                {last.finishedAt ? ` ${ago(last.finishedAt, now)}` : last.receivedAt ? ` (received ${ago(last.receivedAt, now)})` : last.deliveredAt ? ` (delivered ${ago(last.deliveredAt, now)})` : ` (queued ${ago(last.issuedAt, now)})`}
+                {last.result ? ` · ${last.result}` : ''}
+                {last.by ? ` · by ${last.by}` : ''}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
