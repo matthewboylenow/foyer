@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
+import { reloadPlayer } from '@/lib/player-reload';
 
 /**
  * Root-layout error boundary. A display page gets a quiet navy screen that
@@ -11,7 +12,7 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
   const isDisplay = typeof window !== 'undefined' && window.location.pathname.startsWith('/display/');
   useEffect(() => {
     if (!isDisplay) return;
-    const t = setTimeout(() => window.location.reload(), 45_000);
+    const t = setTimeout(() => reloadPlayer(), 45_000);
     return () => clearTimeout(t);
   }, [isDisplay]);
   return (

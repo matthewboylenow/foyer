@@ -83,7 +83,7 @@ function makeScope() {
 
 const DISPLAY = 'https://foyer.test/display/11111111-1111-4111-8111-111111111111';
 const KEYED = `${DISPLAY}/k/abc`;
-const html = (body: string) => () => new Response(`<!doctype html><html><head><script src="/_next/static/chunks/main-abc.js"></script></head><body>${body}</body></html>`, { status: 200, headers: { 'Content-Type': 'text/html' } });
+const html = (body: string) => () => new Response(`<!doctype html><html><head><script src="/_next/static/chunks/main-abc.js"></script></head><body>${body}<script>self.__next_f.push([1,"\\"/_next/static/css/app.css\\""])</script></body></html>`, { status: 200, headers: { 'Content-Type': 'text/html' } });
 // Node's Request refuses mode 'navigate'; shadow the getter on the instance.
 const navigate = (url: string) => {
   const r = new Request(url);
@@ -100,9 +100,11 @@ describe('player service worker', () => {
     await s.install();
   });
 
-  it('precaches the offline page and its chunk at install', async () => {
+  it('precaches the offline page and its chunks at install, reading escaped URLs out of the RSC payload cleanly', async () => {
     const shell = s.stores.get('foyer-shell-__BUILD__')!;
     expect([...shell.keys()]).toEqual(expect.arrayContaining(['https://foyer.test/display/offline', 'https://foyer.test/_next/static/chunks/main-abc.js']));
+    expect(s.fetchCalls).toContain('https://foyer.test/_next/static/css/app.css');
+    expect(s.fetchCalls.some((u) => u.endsWith('\\'))).toBe(false);
   });
 
   it('serves a display page from the network and caches it with its chunks; offline it comes back from the cache', async () => {

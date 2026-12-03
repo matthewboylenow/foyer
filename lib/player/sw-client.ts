@@ -5,6 +5,8 @@
  * cached, and the player behaves as before.
  */
 
+import { kioskUrl } from '@/lib/player-reload';
+
 export function serviceWorkerSupported(): boolean {
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof caches !== 'undefined';
 }
@@ -40,7 +42,9 @@ export async function registerPlayerServiceWorker(): Promise<boolean> {
   try {
     await navigator.serviceWorker.register('/sw.js', { scope: '/' });
     const controlled = await whenControlled(20_000);
-    if (controlled) await ask({ type: 'cache-shell', url: window.location.href }, 30_000);
+    // The keyed kiosk address, not the cleaned one in the address bar: an
+    // offline boot must come back with the player key.
+    if (controlled) await ask({ type: 'cache-shell', url: kioskUrl() }, 30_000);
     return controlled;
   } catch {
     return false;
@@ -73,12 +77,12 @@ function ask<T extends { id?: number }>(msg: Record<string, unknown>, timeoutMs:
  * Fetch every URL into the media cache. Resolves with the URLs that could
  * not be fetched within the deadline (empty when all are ready), or null
  * when no worker controls the page (nothing was cached; the caller decides
- * whether to go ahead). Waits up to ten seconds for a worker to take over
+ * whether to go ahead). Waits up to twenty seconds for a worker to take over
  * first, so the first load's warm-up is not lost.
  */
 export async function precacheMedia(urls: string[], timeoutMs: number): Promise<string[] | null> {
   if (urls.length === 0) return [];
-  if (!(await whenControlled(10_000))) return null;
+  if (!(await whenControlled(20_000))) return null;
   const r = await ask<{ id: number; failed: string[] }>({ type: 'precache', urls }, timeoutMs);
   return r ? r.failed : urls;
 }

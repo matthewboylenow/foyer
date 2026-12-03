@@ -16,6 +16,15 @@ export function rememberKioskUrl(href: string): void {
   }
 }
 
+/** The address the kiosk loaded (keyed when enrolled), else the current one. */
+export function kioskUrl(): string {
+  try {
+    return sessionStorage.getItem(KEY) ?? window.location.href;
+  } catch {
+    return window.location.href;
+  }
+}
+
 export function reloadPlayer(): void {
   let target: string | null = null;
   try {

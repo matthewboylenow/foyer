@@ -68,7 +68,8 @@ async function cachePage(url, response) {
   const html = await res.clone().text();
   await cache.put(url, res);
   const assets = new Set();
-  const re = /\/_next\/static\/[^"'\s)>]+/g;
+  // Stops at a backslash too: the RSC payload holds URLs as escaped strings.
+  const re = /\/_next\/static\/[^"'\s)>\\]+/g;
   let m;
   while ((m = re.exec(html))) assets.add(m[0].replace(/\\u0026/g, '&').replace(/&amp;/g, '&'));
   await Promise.all([...assets].map(async (a) => {
@@ -94,7 +95,9 @@ self.addEventListener('activate', (event) => {
     await Promise.all(clients.map(async (c) => {
       try {
         const u = new URL(c.url);
-        if (isDisplayPage(u)) await cachePage(u.href);
+        // Bounded: a half-up network must not stall activation (and so the
+        // claim) for ever; the page asks again with cache-shell.
+        if (isDisplayPage(u)) await withTimeout(cachePage(u.href), NETWORK_TIMEOUT_MS * 2);
       } catch (e) { /* offline right now; the page asks again when it can */ }
     }));
     const names = await caches.keys();
@@ -214,11 +217,22 @@ self.addEventListener('fetch', (event) => {
   if (isFont(url)) return event.respondWith(cacheFirst(FONTS, req));
 });
 
+// Blob storage answers with CORS headers; should a host ever not, fall back
+// to an opaque fetch so a publish is not held for ever (an opaque body
+// cannot be range-sliced offline, so that video needs the network).
 async function fetchFull(u) {
   const key = new Request(u, { method: 'GET' });
-  let res = await fetch(key);
-  if (!res.ok) throw new Error('status ' + res.status);
-  return res;
+  try {
+    const res = await fetch(key);
+    if (!res.ok) throw new Error('status ' + res.status);
+    return res;
+  } catch (e) {
+    const url = new URL(u, self.location.origin);
+    if (url.origin === self.location.origin || !isMedia(url)) throw e;
+    const opaque = await fetch(new Request(u, { method: 'GET', mode: 'no-cors' }));
+    if (opaque.type !== 'opaque') throw e;
+    return opaque;
+  }
 }
 
 async function precache(urls) {
