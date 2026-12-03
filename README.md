@@ -321,10 +321,13 @@ Displays page shows "media n/m on device", what is being fetched, free
 space and the cached version. The manifest carries each file's `sha256`,
 `bytes` and `ext`; hashes are computed when a file is registered and the
 hourly cron fills in any that are missing. The same agent run also keeps a
-frame watchdog: a small screenshot every five minutes, and if the image is
-identical for fifteen minutes while the playlist is dynamic (several slides
-or a video) it restarts Chromium, at most once per half hour, and the card
-says so. Rollout: "Update Pi agent" (2.2.0) on each Pi.
+frame watchdog: a small screenshot every minute, and if the image is
+identical fifteen times in a row while the playlist is dynamic (several
+slides or a video) it restarts Chromium, at most once per half hour, and
+the card says so; a single still slide is never judged. The media server
+runs as `nobody`, ships in the signed release, and Chromium is allowed to
+reach it from Foyer's origin by a managed policy the installer writes.
+Rollout: "Update Pi agent" (2.2.1) on each Pi.
 
 **Manifests and the pointer.** `t:<tenant>:pub` in the live store is the
 only thing that says which snapshot the screens are on; if it is ever lost

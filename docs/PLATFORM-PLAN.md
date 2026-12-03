@@ -506,15 +506,18 @@ Status (2026-12-03): PR 1 to PR 4 merged and in production; PR 5 open.
   scenarios.
 - PR 5 `pi-media-store`: `media.sha256` (migration 0017, hashed at
   registration, hourly backfill); manifest media `{url, sha256, bytes,
-  ext}` (schema 2); agent 2.2.0 `--sync-media` in a transient unit after
-  each check-in (verify by hash, resume partials, 1 GB / 10 % free-space
+  ext}` (schema 2); agent 2.2.1 `--sync-media` in a transient unit when the
+  check-in's `version` moved, files are missing, or an hour passed (verify by hash, resume partials, 1 GB / 10 % free-space
   guard, 7-day cleanup, `state.json` reported on check-in as
   cachedVersion / mediaReady / mediaTotal / mediaMissing /
   mediaDownloading / mediaFreeMb); `foyer-media-server.py` on
   127.0.0.1:8787 (read-only, ranges, `/ready?sha=`); the player maps CDN
   URLs to local ones when the store has the file; device line shows media
-  readiness; frame watchdog (identical small screenshot for 15 min on
-  dynamic content → restart Chromium, once per half hour).
+  readiness; frame watchdog (a small screenshot a minute; fifteen identical
+  in a row on dynamic content → restart Chromium, once per half hour;
+  static content exempt). The media server is in the signed release list
+  (`RELEASE_FILES`) and runs as `nobody`; the installer writes a Chromium
+  managed policy allowing Foyer's origin to reach 127.0.0.1.
 
 **Priority 4: scheduled events before Christmas**
 - PR 6 `overrides`: overrides with priority, windows, recurrence and

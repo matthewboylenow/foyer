@@ -423,7 +423,6 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
   let alerted = 0;
   const housekeeping = await dailyHousekeeping(now);
   await hourlyPointerCheck(now).catch((err) => console.error('[fleet] pointer check failed', err));
-  await hourlyMediaHashes(now).catch((err) => console.error('[fleet] media hash backfill failed', err));
   const errorAlerts = await alertOnPlayerErrors(all, now).catch((err) => {
     console.error('[fleet] error alerts failed', err);
     return 0;
@@ -488,6 +487,8 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
     }
   }
 
+  // Last, so a slow Blob fetch can never delay an outage alert.
+  await hourlyMediaHashes(now).catch((err) => console.error('[fleet] media hash backfill failed', err));
   return { checked: all.length, newOutages, alerted, errorAlerts, housekeeping: housekeeping || undefined };
 }
 

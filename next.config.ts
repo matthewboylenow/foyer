@@ -7,6 +7,9 @@ const config: NextConfig = {
   // The release manifest route hashes the Pi scripts at request time.
   outputFileTracingIncludes: {
     '/api/pi/release': ['./public/pi/**'],
+    // lib/media/hash.ts reads bundled media to hash it.
+    '/api/media': ['./public/media/**'],
+    '/api/cron/display-check': ['./public/media/**'],
   },
   images: {
     remotePatterns: [

@@ -59,7 +59,9 @@ Media rows carry `sha256` and `bytes`; the manifest lists them with an
 (`public/pi/foyer-agent.sh --sync-media`, served by
 `public/pi/foyer-media-server.py`). Register uploads through
 `POST /api/media` so the hash is computed; never point a media row at a
-URL whose bytes can change. The player maps CDN URLs to local ones in
+URL whose bytes can change. Every file under `public/pi/` that a device
+installs must be in `RELEASE_FILES` (`lib/devices/release.ts`), and any
+change to one of them needs an `AGENT_VERSION` bump. The player maps CDN URLs to local ones in
 `lib/player/local-media.ts`; everything else keeps using the CDN URL.
 
 ## What the player must survive

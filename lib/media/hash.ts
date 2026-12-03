@@ -18,7 +18,7 @@ export async function hashUrl(url: string): Promise<{ sha256: string; bytes: num
     if (rel.includes('..') || rel.startsWith('/')) return null;
     buf = await readFile(path.join(process.cwd(), 'public', 'media', rel));
   } else if (/^https:\/\/[^/]+\.public\.blob\.vercel-storage\.com\//.test(url)) {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) return null;
     buf = Buffer.from(await res.arrayBuffer());
   } else {

@@ -17,9 +17,14 @@ export interface ManifestMediaEntry {
 }
 
 let present: boolean | null = null;
+let probedAt = 0;
+/** A missing store is re-probed after this long (the server may start after Chromium). */
+const NEGATIVE_TTL_MS = 10 * 60_000;
 
 async function probe(): Promise<boolean> {
-  if (present !== null) return present;
+  if (present === true) return true;
+  if (present === false && Date.now() - probedAt < NEGATIVE_TTL_MS) return false;
+  probedAt = Date.now();
   if (typeof window === 'undefined') return false;
   try {
     const ctrl = new AbortController();
@@ -36,6 +41,7 @@ async function probe(): Promise<boolean> {
 /** For testing. */
 export function _resetLocalMediaProbe(): void {
   present = null;
+  probedAt = 0;
 }
 
 /** CDN URL → local URL for every hashed file the Pi has on disk. Empty

@@ -46,7 +46,7 @@ export function sanitizeAgentInfo(body: Record<string, unknown>): AgentInfo {
     mediaMissing: Array.isArray(body.mediaMissing) ? (body.mediaMissing as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 10).map((x) => x.slice(0, 120)) : undefined,
     mediaDownloading: str('mediaDownloading', 160),
     mediaFreeMb: num('mediaFreeMb'),
-    lastStuckRecoveryAt: str('lastStuckRecoveryAt', 40),
+    lastStuckRecoveryAt: (() => { const v = str('lastStuckRecoveryAt', 40); return v && !Number.isNaN(Date.parse(v)) ? v : undefined; })(),
     // remoteIp is set by the server, never taken from the body.
   };
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as AgentInfo;

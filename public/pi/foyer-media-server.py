@@ -135,7 +135,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    os.makedirs(ROOT, exist_ok=True)
+    if not os.path.isdir(ROOT):
+        print("media dir %s missing; serving nothing until the agent creates it" % ROOT, file=sys.stderr)
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     srv.daemon_threads = True
     try:
