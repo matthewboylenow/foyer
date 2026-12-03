@@ -34,7 +34,9 @@ def find(sha):
         for n in os.listdir(ROOT):
             m = NAME.match(n)
             if m and m.group(1) == sha:
-                return os.path.join(ROOT, n)
+                p = os.path.join(ROOT, n)
+                # Only a file this process can actually serve counts as ready.
+                return p if os.access(p, os.R_OK) else None
     except OSError:
         pass
     return None

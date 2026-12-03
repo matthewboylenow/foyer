@@ -29,7 +29,7 @@
 set -u
 AGENT_VERSION="2.2.1"
 
-# Overridable for the test harness (lib/player/__tests__/agent-sync.test.ts).
+# Overridable for the test harness (lib/pi/__tests__/agent-sync.test.ts).
 ETC="${FOYER_ETC:-/etc/foyer}"
 VAR="${FOYER_VAR:-/var/lib/foyer}"
 JOURNAL="$VAR/journal"
@@ -68,6 +68,9 @@ write_media_state() {
 }
 
 sync_media() {
+  # The media server runs as nobody: files must come out world-readable
+  # whatever umask this was started under.
+  umask 022
   mkdir -p "$MEDIA_DIR"; chmod 0755 "$MEDIA_DIR" 2>/dev/null || true
   local res url version manifest
   res="$(curl -fsS --max-time 20 "$FOYER_URL/api/display/$FOYER_DISPLAY_ID?resolve=1" 2>/dev/null)" || return 0
@@ -99,8 +102,8 @@ sync_media() {
     local full="$murl"; [[ "$murl" == /* ]] && full="$FOYER_URL$murl"
     # https only, unless Foyer itself is plain http (a development server).
     local proto='=https'; [[ "$FOYER_URL" == http://* ]] && proto='=http,https'
-    if curl -fsSL --proto "$proto" --max-time 900 -C - -o "$f.part" "$full" 2>/dev/null && [[ "$(sha256sum "$f.part" | awk '{print $1}')" == "$sha" ]]; then
-      mv -f "$f.part" "$f"; ready=$((ready + 1))
+    if curl -fsSL --proto "$proto" --proto-redir "$proto" --max-time 900 -C - -o "$f.part" "$full" 2>/dev/null && [[ "$(sha256sum "$f.part" | awk '{print $1}')" == "$sha" ]]; then
+      chmod 0644 "$f.part"; mv -f "$f.part" "$f"; ready=$((ready + 1))
     else
       rm -f "$f.part"; missing+=("$murl")
     fi
