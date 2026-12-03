@@ -59,8 +59,8 @@ export function verifyCredential(kind: CredentialKind, token: string | null | un
   if (parts.length !== 3) return null;
   const [deviceId, kvText, sig] = parts;
   if (!UUID.test(deviceId)) return null;
+  if (!/^[1-9]\d{0,6}$/.test(kvText)) return null;
   const keyVersion = Number(kvText);
-  if (!Number.isInteger(keyVersion) || keyVersion < 1 || keyVersion > 1_000_000) return null;
   const expected = mac(kind, deviceId, keyVersion);
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);

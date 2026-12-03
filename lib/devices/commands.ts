@@ -8,8 +8,9 @@ import type { AgentCommand } from '@/lib/db/schema';
  *   queued → delivered → received → running → done | failed
  *                                            ↘ expired | superseded
  *
- * A command is a hash `cmd:<id>`; the device's queue is a small JSON list
- * of ids under `t:<tenant>:dev:<device>:cmds` (newest last). Delivery
+ * A command is a hash `cmd:<id>`; the device's queue is a Redis list of
+ * ids under `t:<tenant>:dev:<device>:cmds` (newest last, appended
+ * atomically). Delivery
  * hands out the oldest command that is still `queued` and not past its
  * expiry; a newer command of the same type supersedes an older queued
  * one. The agent acks each transition (lib/devices/agent routes) and
@@ -22,6 +23,8 @@ export type CommandState = 'queued' | 'delivered' | 'received' | 'running' | 'do
 
 export interface DeviceCommand {
   id: string;
+  /** The device this command belongs to; acks from any other device are refused. */
+  deviceId: string;
   type: AgentCommand;
   args: Record<string, string>;
   by: string | null;
@@ -43,6 +46,8 @@ export interface DeviceScope {
 const TERMINAL: CommandState[] = ['done', 'failed', 'expired', 'superseded'];
 const KEEP_SEC = 24 * 3600;
 const QUEUE_MAX = 20;
+/** A command still "running" this long after its last ack is marked failed. */
+const RUNNING_TIMEOUT_SEC = 30 * 60;
 
 /** How long a command may wait to be picked up before it lapses. */
 export const COMMAND_TTL_SEC: Record<AgentCommand, number> = {
@@ -60,18 +65,7 @@ const key = {
 };
 
 async function readQueue(s: DeviceScope): Promise<string[]> {
-  const raw = await live().get(key.queue(s));
-  if (!raw) return [];
-  try {
-    const ids = JSON.parse(raw) as unknown;
-    return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-async function writeQueue(s: DeviceScope, ids: string[]): Promise<void> {
-  await live().set(key.queue(s), JSON.stringify(ids.slice(-QUEUE_MAX)), KEEP_SEC);
+  return live().listAll(key.queue(s));
 }
 
 function parse(h: Record<string, string> | null): DeviceCommand | null {
@@ -84,6 +78,7 @@ function parse(h: Record<string, string> | null): DeviceCommand | null {
   }
   return {
     id: h.id,
+    deviceId: h.deviceId ?? '',
     type: h.type as AgentCommand,
     args,
     by: h.by || null,
@@ -108,13 +103,23 @@ async function patch(s: DeviceScope, id: string, fields: Record<string, string>)
   await live().hset(key.cmd(s, id), fields, KEEP_SEC);
 }
 
-/** Lapse anything past its expiry; returns the live list. */
+/** Lapse anything past its expiry, and anything left running too long;
+ *  returns the live list. */
 async function settle(s: DeviceScope, cmds: DeviceCommand[], now: Date): Promise<DeviceCommand[]> {
   for (const c of cmds) {
-    if (!TERMINAL.includes(c.state) && ['queued', 'delivered'].includes(c.state) && new Date(c.expiresAt) <= now) {
+    if (TERMINAL.includes(c.state)) continue;
+    if (['queued', 'delivered'].includes(c.state) && new Date(c.expiresAt) <= now) {
       c.state = 'expired';
       c.finishedAt = now.toISOString();
       await patch(s, c.id, { state: 'expired', finishedAt: c.finishedAt });
+    } else if (['received', 'running'].includes(c.state)) {
+      const since = new Date(c.receivedAt ?? c.deliveredAt ?? c.issuedAt).getTime();
+      if (now.getTime() - since > RUNNING_TIMEOUT_SEC * 1000) {
+        c.state = 'failed';
+        c.finishedAt = now.toISOString();
+        c.result = 'no result from the device within 30 minutes';
+        await patch(s, c.id, { state: 'failed', finishedAt: c.finishedAt, result: c.result });
+      }
     }
   }
   return cmds;
@@ -138,6 +143,7 @@ export async function queueDeviceCommand(
   }
   const cmd: DeviceCommand = {
     id: randomUUID(),
+    deviceId: s.deviceId,
     type,
     args,
     by,
@@ -148,6 +154,7 @@ export async function queueDeviceCommand(
   };
   await patch(s, cmd.id, {
     id: cmd.id,
+    deviceId: s.deviceId,
     type,
     args: JSON.stringify(args),
     by: by ?? '',
@@ -156,7 +163,7 @@ export async function queueDeviceCommand(
     state: 'queued',
     attempts: '0',
   });
-  await writeQueue(s, [...ids, cmd.id]);
+  await live().listAppend(key.queue(s), cmd.id, QUEUE_MAX, KEEP_SEC);
   return cmd;
 }
 
@@ -191,8 +198,12 @@ export async function ackDeviceCommand(
 ): Promise<DeviceCommand | null> {
   const cur = parse(await live().hgetall(key.cmd(s, id)));
   if (!cur) return null;
+  // Only the device the command was issued to may acknowledge it.
+  if (cur.deviceId && cur.deviceId !== s.deviceId) return null;
   const order: CommandState[] = ['queued', 'delivered', 'received', 'running', 'done', 'failed'];
   if (TERMINAL.includes(cur.state)) return cur;
+  // A command the server never delivered cannot be acknowledged.
+  if (cur.state === 'queued') return cur;
   if (order.indexOf(state) < order.indexOf(cur.state)) return cur;
   const fields: Record<string, string> = { state };
   if (state === 'received') fields.receivedAt = now.toISOString();

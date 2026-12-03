@@ -6,6 +6,7 @@ import { verifyCredential } from '../keys';
 const inserted: unknown[] = [];
 const updated: unknown[] = [];
 const display = { id: '11111111-1111-4111-8111-111111111111', tenantId: 'tenant-a', name: 'Meaney Hall', orientation: 'portrait', hardware: 'browser' };
+vi.mock('@/lib/fleet', () => ({ invalidateDisplayCache: async () => {} }));
 vi.mock('@/lib/db/client', () => ({
   db: {
     query: { displays: { findFirst: async () => display } },
@@ -15,7 +16,7 @@ vi.mock('@/lib/db/client', () => ({
         where: () => {
           updated.push(v);
           const p = Promise.resolve([]) as Promise<unknown[]> & { returning: () => Promise<unknown[]> };
-          p.returning = async () => [];
+          p.returning = async () => [{ id: '22222222-2222-4222-8222-222222222222', tenantId: 'tenant-a', keyVersion: 2, config: {} }];
           return p;
         },
       }),
@@ -52,5 +53,13 @@ describe('enrollment codes', () => {
     // Second use fails.
     expect(await redeemEnrollCode(code, {})).toBeNull();
     expect(await redeemEnrollCode('ZZZZ-ZZZZ', {})).toBeNull();
+  });
+
+  it('re-enrolling an existing device rotates its key version', async () => {
+    const { code } = await mintEnrollCode({ tenantId: 'tenant-a', displayId: display.id, deviceName: 'Meaney Hall Pi', by: 'matt', deviceId: '22222222-2222-4222-8222-222222222222' });
+    const r = await redeemEnrollCode(code, { hostname: 'foyer-meaney' });
+    expect(verifyCredential('agent', r!.agentToken)).toEqual({ deviceId: '22222222-2222-4222-8222-222222222222', keyVersion: 2 });
+    expect(inserted).toHaveLength(0);
+    expect(updated.some((u) => (u as { keyRotatedAt?: unknown }).keyRotatedAt instanceof Date)).toBe(true);
   });
 });

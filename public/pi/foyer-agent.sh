@@ -43,15 +43,22 @@ FOYER_ROTATE="${FOYER_ROTATE:-0}"
 log() { echo "$(date -Is) $*"; }
 now_ms() { date +%s%3N; }
 
-TOKEN=""
-[[ -s "$ETC/agent.token" ]] && TOKEN="$(tr -d '[:space:]' < "$ETC/agent.token")"
-enrolled() { [[ -n "$TOKEN" ]]; }
+# The token never goes on a command line (argv is readable by every local
+# user): curl reads the header from a root-only file.
+HDR=""
+if [[ -s "$ETC/agent.token" ]]; then
+  HDR="$(mktemp -p /dev/shm foyer-hdr.XXXXXX 2>/dev/null || mktemp)"
+  chmod 0600 "$HDR"
+  printf 'Authorization: Bearer %s\n' "$(tr -d '[:space:]' < "$ETC/agent.token")" > "$HDR"
+fi
+trap '[[ -n "$HDR" ]] && rm -f "$HDR"' EXIT
+enrolled() { [[ -n "$HDR" ]]; }
 
 api() {
   # api METHOD PATH [curl args…]  — adds the bearer header when enrolled.
   local method="$1" path="$2"; shift 2
   if enrolled; then
-    curl -fsS --max-time 20 -X "$method" "$FOYER_URL$path" -H "Authorization: Bearer $TOKEN" "$@"
+    curl -fsS --max-time 20 -X "$method" "$FOYER_URL$path" -H "@$HDR" "$@"
   else
     curl -fsS --max-time 20 -X "$method" "$FOYER_URL$path" "$@"
   fi
@@ -169,7 +176,8 @@ fi
 # Dedupe: a command id already past "received" is never run twice.
 if [[ -n "$cmd_id" ]]; then
   case "$(last_state "$cmd_id")" in
-    received|running|done|failed) log "command $cmd_id already handled ($(last_state "$cmd_id"))"; ack "$cmd_id" done "already handled"; exit 0 ;;
+    running|done|failed) log "command $cmd_id already handled ($(last_state "$cmd_id"))"; ack "$cmd_id" done "already handled"; exit 0 ;;
+    received) log "command $cmd_id was received but never ran (power cut?); running it now" ;;
   esac
   journal "$cmd_id" "$cmd_type" received; ack "$cmd_id" received
 fi
@@ -226,9 +234,9 @@ do_enroll() {
   dev="$(echo "$resp" | jq -r '.deviceId // empty')"; tok="$(echo "$resp" | jq -r '.agentToken // empty')"
   key="$(echo "$resp" | jq -r '.playerKey // empty')"; pub="$(echo "$resp" | jq -r '.releasePublicKey // empty')"
   [[ -z "$dev" || -z "$tok" || -z "$key" ]] && { finish failed "enrollment reply incomplete"; return; }
-  umask 077
-  printf '%s\n' "$tok" > "$ETC/agent.token"; printf '%s\n' "$key" > "$ETC/player.key"
-  umask 022
+  ( umask 077; printf '%s\n' "$tok" > "$ETC/agent.token" )
+  # The kiosk launcher runs as the desktop user and needs the player key.
+  printf '%s\n' "$key" > "$ETC/player.key"; chown "root:$FOYER_USER" "$ETC/player.key"; chmod 0640 "$ETC/player.key"
   [[ -n "$pub" ]] && printf '%s' "$pub" > "$ETC/release.pub"
   if grep -q '^FOYER_DEVICE_ID=' "$ETC/foyer.env"; then sed -i "s|^FOYER_DEVICE_ID=.*|FOYER_DEVICE_ID=$dev|" "$ETC/foyer.env"; else echo "FOYER_DEVICE_ID=$dev" >> "$ETC/foyer.env"; fi
   log "enrolled as device $dev; restarting the player on its keyed URL"
@@ -250,6 +258,10 @@ do_update() {
   local want have; want="$(echo "$cmd_args" | jq -r '.version // empty')"; have="$(jq -r '.version' "$tmp/release.json")"
   if [[ -n "$want" && "$want" != "$have" ]]; then finish failed "server offers $have, command asked for $want"; rm -rf "$tmp"; return; fi
   if [[ "$have" == "$AGENT_VERSION" && -z "$want" ]]; then finish done "already on $have"; rm -rf "$tmp"; return; fi
+  # Never step backwards unless the admin named the version explicitly.
+  if [[ -z "$want" && "$(printf '%s\n%s\n' "$AGENT_VERSION" "$have" | sort -V | tail -1)" != "$have" ]]; then
+    finish failed "refusing to downgrade from $AGENT_VERSION to $have"; rm -rf "$tmp"; return
+  fi
   start
   local ok=1
   while IFS=$'\t' read -r fpath fsha; do
@@ -259,10 +271,13 @@ do_update() {
     [[ "$got" == "$fsha" ]] || { log "hash mismatch for $fpath"; ok=0; break; }
   done < <(jq -r '.files[] | "\(.path)\t\(.sha256)"' "$tmp/release.json")
   [[ $ok -eq 1 ]] || { finish failed "download or hash check failed"; rm -rf "$tmp"; return; }
-  # Install atomically (new inode: safe while this script is running).
-  chmod 0755 "$tmp/foyer-agent.sh" "$tmp/install.sh"
-  mv -f "$tmp/foyer-agent.sh" /usr/local/bin/foyer-agent.sh
-  mv -f "$tmp/install.sh" /usr/local/bin/foyer-install.sh
+  # Install atomically: stage on the destination filesystem so mv is a
+  # rename (new inode, so the running copy of this script is unaffected,
+  # and a power cut leaves either the old or the new file, never neither).
+  local stage; stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "cannot stage in /usr/local/bin"; rm -rf "$tmp"; return; }
+  cp "$tmp/foyer-agent.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-agent.sh
+  stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)"
+  cp "$tmp/install.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-install.sh
   # Refresh the kiosk launcher and units from the new installer; it reads
   # foyer.env and never rewrites identity, tokens or local.env.
   bash /usr/local/bin/foyer-install.sh --agent-only >/tmp/foyer-update.log 2>&1 || log "installer refresh reported a problem (see /tmp/foyer-update.log)"
@@ -284,8 +299,9 @@ case "$cmd_type" in
   update)
     do_update ;;
   enroll)
-    enrolled && { finish done "already enrolled"; exit 0; }
-    do_enroll "$(echo "$cmd_args" | jq -r '.code // empty')" ;;
+    # Not yet enrolled: first enrolment. Already enrolled: a re-enrolment
+    # code from the admin rotates this device's credentials.
+    start; do_enroll "$(echo "$cmd_args" | jq -r '.code // empty')" ;;
   *)
     finish failed "unknown command '$cmd_type'" ;;
 esac

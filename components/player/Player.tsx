@@ -9,6 +9,7 @@ import { FitCanvas } from './FitCanvas';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
+import { reloadPlayer } from '@/lib/player-reload';
 import type { SlideOrientation } from '@/lib/db/schema';
 
 type PlayerSlide = {
@@ -311,7 +312,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         slideId: current.id,
         context: { templateType: current.templateType, expectedMs: expected },
       });
-      window.location.reload();
+      reloadPlayer();
     }, expected);
     return () => clearTimeout(watchdog);
   }, [currentIndex, pool, displayId]);
@@ -322,7 +323,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       const now = new Date();
       const ny = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
       if (ny.getHours() === 3 && ny.getMinutes() === 0) {
-        window.location.reload();
+        reloadPlayer();
       }
     }, 60_000);
     return () => clearInterval(interval);
@@ -354,7 +355,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as { version?: string | null; reload?: boolean };
         if (data.reload) {
-          window.location.reload();
+          reloadPlayer();
           return;
         }
         if (data.version && data.version !== versionRef.current) {

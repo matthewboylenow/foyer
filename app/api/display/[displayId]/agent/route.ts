@@ -79,7 +79,7 @@ export async function POST(
   // agent redeems it at /api/enroll and moves to the token routes. (A v1
   // agent logs "unknown command" and carries on; "update" it first.)
   if (!command) {
-    const code = await takeLegacyEnrollCode(scope);
+    const code = await takeLegacyEnrollCode(scope, { hostname: info.hostname, model: info.model, agentVersion: info.agentVersion });
     if (code) return Response.json({ ok: true, command: 'enroll', code }, { headers: NO_STORE });
   }
   return Response.json({ ok: true, command }, { headers: NO_STORE });

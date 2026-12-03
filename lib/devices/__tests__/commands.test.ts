@@ -54,6 +54,25 @@ describe('device command state machine', () => {
     expect((await nextDeviceCommand(scope, new Date(t + 6)))?.id).toBe(b.id);
   });
 
+  it('refuses an ack for an undelivered command, from another device, and times out a stalled run', async () => {
+    const c = await queueDeviceCommand(scope, 'update', null, {}, new Date(t));
+    expect((await ackDeviceCommand(scope, c.id, 'done', undefined, new Date(t)))?.state).toBe('queued');
+    await nextDeviceCommand(scope, new Date(t));
+    expect(await ackDeviceCommand({ ...scope, deviceId: '22222222-2222-4222-8222-222222222222' }, c.id, 'done', 'spoof', new Date(t))).toBeNull();
+    await ackDeviceCommand(scope, c.id, 'running', undefined, new Date(t));
+    t += 31 * 60_000;
+    expect((await listDeviceCommands(scope, new Date(t)))[0]).toMatchObject({ state: 'failed', result: expect.stringContaining('30 minutes') });
+  });
+
+  it('concurrent queueing keeps every command', async () => {
+    await Promise.all([
+      queueDeviceCommand(scope, 'reboot', 'a', {}, new Date(t)),
+      queueDeviceCommand(scope, 'screenshot', 'b', {}, new Date(t)),
+      queueDeviceCommand(scope, 'update', 'c', {}, new Date(t)),
+    ]);
+    expect((await listDeviceCommands(scope, new Date(t))).map((c) => c.type).sort()).toEqual(['reboot', 'screenshot', 'update']);
+  });
+
   it('rotate carries its args; ack of an unknown id is null', async () => {
     const c = await queueDeviceCommand(scope, 'rotate', 'matt', { degrees: '270' }, new Date(t));
     expect((await nextDeviceCommand(scope, new Date(t)))?.args).toEqual({ degrees: '270' });

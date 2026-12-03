@@ -133,4 +133,10 @@ export class ResilientStore implements LiveStore {
   checkin(req: CheckinRequest) {
     return this.run((s) => s.checkin(req));
   }
+  listAppend(key: string, value: string, max: number, ttlSec: number) {
+    return this.run((s) => s.listAppend(key, value, max, ttlSec));
+  }
+  listAll(key: string) {
+    return this.run((s) => s.listAll(key));
+  }
 }

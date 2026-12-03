@@ -61,6 +61,8 @@ export interface CheckinResult {
   first: boolean;
   command: string | null;
   gets: (string | null)[];
+  /** The hash before this check-in (null on first contact). */
+  prev: Fields | null;
 }
 
 export interface LiveStore {
@@ -81,6 +83,9 @@ export interface LiveStore {
   incr(key: string, ttlSec: number): Promise<number>;
   beat(req: BeatRequest): Promise<BeatResult>;
   checkin(req: CheckinRequest): Promise<CheckinResult>;
+  /** Append to a list, keeping at most `max` newest entries; sets the TTL. Atomic on Redis. */
+  listAppend(key: string, value: string, max: number, ttlSec: number): Promise<void>;
+  listAll(key: string): Promise<string[]>;
 }
 
 /** The field updates a beat applies, shared by the non-Lua stores. */
@@ -166,10 +171,19 @@ export class MemoryStore implements LiveStore {
     const prev = await this.hgetall(req.agentKey);
     const gets = await this.mget(req.getKeys);
     if (beatLimited(prev ? { lastBeat: prev.lastSeen } : null, { ...req, liveKey: '', reloadKey: '', slideId: null, viewport: null, deviceId: null })) {
-      return { limited: true, first: false, command: null, gets };
+      return { limited: true, first: false, command: null, gets, prev };
     }
     await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
     const command = await this.getdel(req.cmdKey);
-    return { limited: false, first: !prev, command, gets };
+    return { limited: false, first: !prev, command, gets, prev };
+  }
+  private lists = new Map<string, { v: string[]; exp: number | null }>();
+  async listAppend(key: string, value: string, max: number, ttlSec: number) {
+    const cur = this.alive(this.lists, key);
+    const v = [...(cur?.v ?? []), value].slice(-max);
+    this.lists.set(key, { v, exp: this.clock() + ttlSec * 1000 });
+  }
+  async listAll(key: string) {
+    return [...(this.alive(this.lists, key)?.v ?? [])];
   }
 }

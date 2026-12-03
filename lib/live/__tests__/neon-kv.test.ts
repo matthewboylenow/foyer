@@ -70,18 +70,21 @@ describe('NeonKvStore against the real driver shape', () => {
     expect(await store.incr('k', 60)).toBe(4);
   });
 
-  it('hash writes are budgeted to one per key per window; sets and deletes are not', async () => {
+  it('per-minute hashes are budgeted to one write per key per window; sets, deletes and other hashes are not', async () => {
     let t = 0;
     const store = new NeonKvStore(300_000, () => t);
-    await store.hset('h', { a: '1' });
-    await store.hset('h', { a: '2' });
+    await store.hset('t:a:d:x:live', { a: '1' });
+    await store.hset('t:a:d:x:live', { a: '2' });
+    await store.hset('t:a:cmd:1', { state: 'queued' });
+    await store.hset('t:a:cmd:1', { state: 'done' });
     await store.set('s', 'x');
     await store.set('s', 'y');
     await store.del('s');
-    expect(executed.filter((q) => q.includes(`'h'`) && q.startsWith('insert'))).toHaveLength(1);
+    // One live write (second dropped), two command writes (never dropped).
+    expect(executed.filter((q) => q.includes(`'h'`) && q.startsWith('insert'))).toHaveLength(3);
     expect(executed.filter((q) => q.includes("'s'")).length).toBeGreaterThanOrEqual(2);
     t += 300_001;
-    await store.hset('h', { a: '3' });
-    expect(executed.filter((q) => q.includes("'h'")).length).toBe(2);
+    await store.hset('t:a:d:x:live', { a: '3' });
+    expect(executed.filter((q) => q.includes(`'h'`) && q.startsWith('insert'))).toHaveLength(4);
   });
 });

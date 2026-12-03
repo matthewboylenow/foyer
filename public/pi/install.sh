@@ -108,6 +108,7 @@ as_user() { sudo -u "$KIOSK_USER" -H "$@"; }
 if dpkg -s lightdm >/dev/null 2>&1; then EDITION=desktop; else EDITION=lite; fi
 
 # ── 1. Packages ──────────────────────────────────────────────────────────────
+if [[ $AGENT_ONLY -eq 0 ]]; then
 say "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -124,6 +125,8 @@ if [[ "$EDITION" == "lite" ]]; then
   systemctl enable --now seatd >/dev/null 2>&1 || true
   for g in video render input seat tty; do usermod -aG "$g" "$KIOSK_USER" 2>/dev/null || true; done
 fi
+
+fi # packages (skipped on --agent-only: an update must not run apt)
 
 CHROMIUM_BIN="$(command -v chromium || command -v chromium-browser || true)"
 if [[ -z "$CHROMIUM_BIN" ]]; then
@@ -401,11 +404,13 @@ EOF
 systemctl daemon-reload
 systemctl enable --now foyer-agent.timer >/dev/null
 
-say "Checking in for the first time"
-if /usr/local/bin/foyer-agent.sh; then
-  echo "The display should now show as a Raspberry Pi in the Foyer admin."
-else
-  echo "First check-in failed — check the URL and display id in /etc/foyer/foyer.env." >&2
+if [[ $AGENT_ONLY -eq 0 ]]; then
+  say "Checking in for the first time"
+  if /usr/local/bin/foyer-agent.sh; then
+    echo "The display should now show as a Raspberry Pi in the Foyer admin."
+  else
+    echo "First check-in failed — check the URL and display id in /etc/foyer/foyer.env." >&2
+  fi
 fi
 
 # ── 5. Tailscale (optional) ──────────────────────────────────────────────────
@@ -423,13 +428,16 @@ if [[ $TAILSCALE -eq 1 ]]; then
       IFS= read -rs TS_KEY < /dev/tty; echo > /dev/tty
     fi
     if [[ -n "$TS_KEY" ]]; then
-      # --ssh lets you reach the Pi through Tailscale SSH under your ACLs; no DNS override.
-      if tailscale up --auth-key="$TS_KEY" --advertise-tags=tag:foyer-signage --ssh --accept-dns=false >/dev/null 2>&1; then
+      # The key goes to tailscale through a root-only file, never on its
+      # command line. --ssh lets you reach the Pi through Tailscale SSH
+      # under your ACLs; no DNS override.
+      TS_FILE="$(mktemp -p /dev/shm foyer-ts.XXXXXX 2>/dev/null || mktemp)"; chmod 0600 "$TS_FILE"; printf '%s' "$TS_KEY" > "$TS_FILE"; unset TS_KEY
+      if tailscale up --auth-key="file:$TS_FILE" --advertise-tags=tag:foyer-signage --ssh --accept-dns=false >/dev/null 2>&1; then
         echo "Tailscale: $(tailscale ip -4 2>/dev/null | head -1)"
       else
         echo "tailscale up failed (is the key single-use and allowed for tag:foyer-signage?)." >&2
       fi
-      unset TS_KEY
+      rm -f "$TS_FILE"
     else
       echo "No Tailscale key given; skipping." >&2
     fi

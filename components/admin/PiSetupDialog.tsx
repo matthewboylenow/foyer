@@ -18,6 +18,8 @@ interface PiSetupDialogProps {
   onOpenChange: (open: boolean) => void;
   display: { id: string; name: string; orientation: string };
   baseUrl: string;
+  /** Rotation the device last reported, to prefill (a re-run must not flip it). */
+  reportedRotation?: number | null;
 }
 
 function slugify(s: string): string {
@@ -33,35 +35,21 @@ function slugify(s: string): string {
  * the command itself (URL, display id, rotation, hostname), so the person at
  * the TV only has to paste it.
  */
-export function PiSetupDialog({ open, onOpenChange, display, baseUrl }: PiSetupDialogProps) {
-  const [rotate, setRotate] = useState(display.orientation === 'landscape' ? '0' : '90');
+export function PiSetupDialog({ open, onOpenChange, display, baseUrl, reportedRotation }: PiSetupDialogProps) {
+  const [rotate, setRotate] = useState(
+    reportedRotation !== undefined && reportedRotation !== null ? String(reportedRotation) : display.orientation === 'landscape' ? '0' : '90',
+  );
   const [hostname, setHostname] = useState(`foyer-${slugify(display.name) || 'screen'}`);
   const [tailscale, setTailscale] = useState(false);
   const [copied, setCopied] = useState(false);
   const [code, setCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [minting, setMinting] = useState(false);
 
-  // A fresh one-time code each time the dialog opens; it is useless after
-  // one use or fifteen minutes, so showing it here is safe.
+  // Codes are minted on demand (each is good for one use, fifteen minutes),
+  // so opening the dialog to read the instructions costs nothing.
   useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setMinting(true);
-    fetch(`/api/displays/${display.id}/enroll-code`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j: { code: string; expiresAt: string } | null) => {
-        if (!cancelled) setCode(j);
-      })
-      .catch(() => {
-        if (!cancelled) setCode(null);
-      })
-      .finally(() => {
-        if (!cancelled) setMinting(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, display.id]);
+    if (!open) setCode(null);
+  }, [open]);
 
   const command = useMemo(() => {
     const parts = [
@@ -152,10 +140,10 @@ export function PiSetupDialog({ open, onOpenChange, display, baseUrl }: PiSetupD
                     {new Date(code.expiresAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}
                   </span>
                 ) : (
-                  <span>{minting ? 'Minting a code…' : 'Could not mint a code'}</span>
+                  <span>{minting ? 'Minting a code…' : 'Generate a one-time code to complete the command.'}</span>
                 )}
                 <Button type="button" variant="outline" size="sm" onClick={newCode} disabled={minting}>
-                  New code
+                  {code ? 'New code' : 'Generate code'}
                 </Button>
               </div>
             </div>

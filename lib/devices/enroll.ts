@@ -5,6 +5,9 @@ import { devices, displays } from '@/lib/db/schema';
 import type { Device } from '@/lib/db/schema';
 import { live } from '@/lib/live';
 import { issueCredential } from './keys';
+import { invalidateDeviceCache } from './auth';
+import { invalidateDisplayCache } from '@/lib/fleet';
+import { sql } from 'drizzle-orm';
 import { publicKeyPem, releaseKeyConfigured } from './release';
 
 /**
@@ -89,11 +92,21 @@ export async function redeemEnrollCode(
 
   let device: Device | undefined;
   if (ticket.deviceId) {
+    // Re-enrolment rotates: new key version, previous one honoured for the
+    // grace period so a device mid-update is not locked out.
     [device] = await db
       .update(devices)
-      .set({ hostname: info.hostname?.slice(0, 120) ?? null, agentVersion: info.agentVersion?.slice(0, 32) ?? null, enrolledAt: new Date(), enrolledBy: ticket.by })
+      .set({
+        hostname: info.hostname?.slice(0, 120) ?? null,
+        agentVersion: info.agentVersion?.slice(0, 32) ?? null,
+        enrolledAt: new Date(),
+        enrolledBy: ticket.by,
+        keyVersion: sql`${devices.keyVersion} + 1`,
+        keyRotatedAt: new Date(),
+      })
       .where(and(eq(devices.id, ticket.deviceId), eq(devices.tenantId, ticket.tenantId)))
       .returning();
+    if (device) await invalidateDeviceCache(device.id);
   }
   if (!device) {
     [device] = await db
@@ -113,6 +126,7 @@ export async function redeemEnrollCode(
   // The display is a Pi display from now on.
   if (display.hardware !== 'pi') {
     await db.update(displays).set({ hardware: 'pi' }).where(eq(displays.id, display.id));
+    await invalidateDisplayCache(display.id);
   }
   return {
     tenantId: device.tenantId,

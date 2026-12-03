@@ -67,10 +67,11 @@ describe('UpstashStore wire shapes', () => {
   });
 
   it('checkin decodes first contact and the command', async () => {
-    const r = await store([[0, 1, '{"command":"reboot"}', []]]).checkin({ agentKey: 'a', cmdKey: 'c', getKeys: [], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
-    expect(r).toEqual({ limited: false, first: true, command: '{"command":"reboot"}', gets: [] });
-    const none = await store([[0, 0, null, []]]).checkin({ agentKey: 'a', cmdKey: 'c', getKeys: [], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
+    const r = await store([[0, 1, '{"command":"reboot"}', [], []]]).checkin({ agentKey: 'a', cmdKey: 'c', getKeys: [], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
+    expect(r).toEqual({ limited: false, first: true, command: '{"command":"reboot"}', gets: [], prev: null });
+    const none = await store([[0, 0, null, [], ['lastSeen', '5', 'info', '{"agentVersion":"2.0.0"}']]]).checkin({ agentKey: 'a', cmdKey: 'c', getKeys: [], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
     expect(none.command).toBeNull();
+    expect(none.prev).toEqual({ lastSeen: '5', info: '{"agentVersion":"2.0.0"}' });
   });
 
   it('incr pipelines INCR with EXPIRE NX and returns the count', async () => {

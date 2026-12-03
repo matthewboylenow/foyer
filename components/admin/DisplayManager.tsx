@@ -238,6 +238,27 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
     }
   }
 
+  async function rotateDevice(deviceId: string) {
+    try {
+      const res = await fetch(`/api/devices/${deviceId}/rotate`, { method: 'POST' });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success('New credentials queued — the device re-enrols on its next check-in; the old ones work for 7 days');
+    } catch {
+      toast.error("Couldn't rotate credentials");
+    }
+  }
+
+  async function revokeDevice(deviceId: string, name: string) {
+    if (!confirm(`Revoke "${name}"? Its credentials stop working immediately. Re-enrol it to bring it back.`)) return;
+    try {
+      const res = await fetch(`/api/devices/${deviceId}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success('Device revoked');
+    } catch {
+      toast.error("Couldn't revoke the device");
+    }
+  }
+
   async function enrollExisting(displayId: string) {
     try {
       const res = await fetch(`/api/displays/${displayId}/enroll-code`, {
@@ -304,6 +325,8 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
           onChangeOrientation={changeOrientation}
           onCommand={sendCommand}
           onDeviceCommand={sendDeviceCommand}
+          onDeviceRotate={rotateDevice}
+          onDeviceRevoke={revokeDevice}
           onEnrollExisting={enrollExisting}
           onSetHardware={setHardware}
         />
@@ -408,6 +431,8 @@ function DisplayCard({
   onChangeOrientation,
   onCommand,
   onDeviceCommand,
+  onDeviceRotate,
+  onDeviceRevoke,
   onEnrollExisting,
   onSetHardware,
 }: {
@@ -420,6 +445,8 @@ function DisplayCard({
   onChangeOrientation: (id: string, next: SlideOrientation) => void;
   onCommand: (id: string, command: AgentCommand) => void;
   onDeviceCommand: (deviceId: string, command: AgentCommand, args?: Record<string, string>) => void;
+  onDeviceRotate: (deviceId: string) => void;
+  onDeviceRevoke: (deviceId: string, name: string) => void;
   onEnrollExisting: (displayId: string) => void;
   onSetHardware: (id: string, hardware: 'optisigns' | 'browser') => void;
 }) {
@@ -740,14 +767,18 @@ function DisplayCard({
                 </>
               )}
               {isPi && (status?.devices.length ?? 0) === 0 && (
-                <button
-                  type="button"
-                  onClick={() => onEnrollExisting(d.id)}
-                  className="text-xs text-rust hover:underline block"
-                  title="Hands a one-time code to the Pi over its next check-in; it enrols itself and moves to token authentication."
-                >
-                  Enrol this Pi (no hands needed)
-                </button>
+                Number((info?.agentVersion ?? '0').split('.')[0]) >= 2 ? (
+                  <button
+                    type="button"
+                    onClick={() => onEnrollExisting(d.id)}
+                    className="text-xs text-rust hover:underline block"
+                    title="Hands a one-time code to the Pi over its next check-in; it enrols itself and moves to token authentication."
+                  >
+                    Enrol this Pi (no hands needed)
+                  </button>
+                ) : (
+                  <span className="text-xs text-navy/45 block">Update the Pi agent to v2, then enrol it here</span>
+                )
               )}
             </Fact>
             <Fact label="Uptime">
@@ -762,7 +793,7 @@ function DisplayCard({
           </div>
 
           {status?.devices && status.devices.length > 0 && (
-            <DeviceList devices={status.devices} now={now} onCommand={onDeviceCommand} />
+            <DeviceList devices={status.devices} now={now} onCommand={onDeviceCommand} onRotate={onDeviceRotate} onRevoke={onDeviceRevoke} />
           )}
 
           {/* History strip */}
@@ -805,6 +836,7 @@ function DisplayCard({
       </div>
 
       <PiSetupDialog
+        reportedRotation={info?.rotation ?? status?.devices?.find((dv) => dv.info?.rotation !== undefined)?.info?.rotation ?? null}
         open={piOpen}
         onOpenChange={setPiOpen}
         display={{ id: d.id, name: d.name, orientation }}
@@ -904,10 +936,14 @@ function DeviceList({
   devices,
   now,
   onCommand,
+  onRotate,
+  onRevoke,
 }: {
   devices: DeviceStatus[];
   now: number;
   onCommand: (deviceId: string, command: AgentCommand, args?: Record<string, string>) => void;
+  onRotate: (deviceId: string) => void;
+  onRevoke: (deviceId: string, name: string) => void;
 }) {
   return (
     <div className="mt-4 border-t border-navy/10 pt-3 space-y-3">
@@ -925,6 +961,7 @@ function DeviceList({
                   {dv.kind === 'pi' ? 'Raspberry Pi' : 'browser'}
                   {dv.hostname ? ` · ${dv.hostname}` : ''}
                   {dv.agentVersion ? ` · agent ${dv.agentVersion}` : ''}
+                  {` · keys v${dv.keyVersion}`}
                   {' · '}
                   {dv.lastSeenAt ? `seen ${ago(dv.lastSeenAt, now)}` : 'never seen'}
                 </span>
@@ -958,6 +995,12 @@ function DeviceList({
                     <option value="180">180°</option>
                     <option value="270">270°</option>
                   </select>
+                  <Button variant="ghost" size="sm" onClick={() => onRotate(dv.id)} disabled={!online} title="Issue new credentials over the device's own channel (key version +1)">
+                    Rotate keys
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => onRevoke(dv.id, dv.name)} title="Revoke this device's credentials now" className="text-rust">
+                    Revoke
+                  </Button>
                 </div>
               )}
             </div>

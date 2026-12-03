@@ -2,7 +2,9 @@ import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { invalidateDisplayCache, invalidateVersionCache } from '@/lib/fleet';
 import { forgetDisplay, uncache } from '@/lib/live/state';
-import { displays } from '@/lib/db/schema';
+import { devices, displays } from '@/lib/db/schema';
+import { invalidateDeviceCache } from '@/lib/devices/auth';
+import { forgetDevice } from '@/lib/live/state';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 
@@ -55,7 +57,15 @@ export async function DELETE(
   if (!tenant || !existing || existing.tenantId !== tenant.id) {
     return Response.json({ error: 'Not found' }, { status: 404 });
   }
+  // Devices cascade in Neon; their caches and live keys must go too, or a
+  // deleted device's token keeps working for up to ten minutes.
+  const owned = await db.query.devices.findMany({ where: eq(devices.displayId, id), columns: { id: true } });
   await db.delete(displays).where(eq(displays.id, id));
-  await Promise.all([invalidateDisplayCache(id), uncache('global', 'displays:active'), forgetDisplay({ tenantId: existing.tenantId, id })]);
+  await Promise.all([
+    invalidateDisplayCache(id),
+    uncache('global', 'displays:active'),
+    forgetDisplay({ tenantId: existing.tenantId, id }),
+    ...owned.flatMap((dv) => [invalidateDeviceCache(dv.id), forgetDevice({ tenantId: existing.tenantId, deviceId: dv.id, displayId: id })]),
+  ]);
   return new Response(null, { status: 204 });
 }

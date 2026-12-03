@@ -305,12 +305,11 @@ export interface DeviceCheckinResult {
   storedAgentVersion: string | null;
 }
 
-/** One v2 check-in, one store command: vitals into the device hash. The
- *  command queue is separate (lib/devices/commands.ts), so the script's
- *  command slot is unused here. */
+/** One v2 check-in, one store command: vitals into the device hash; the
+ *  previous hash comes back in the same reply. The command queue is
+ *  separate (lib/devices/commands.ts), so the script's command slot is
+ *  unused here. */
 export async function checkinDevice(scope: DeviceScope, info: AgentInfo, now = new Date()): Promise<DeviceCheckinResult> {
-  const prevRaw = await live().hgetall(k.devAgent(scope));
-  const prev = parseAgent(prevRaw);
   const r = await live().checkin({
     agentKey: k.devAgent(scope),
     cmdKey: k.devCmdLegacy(scope),
@@ -320,6 +319,7 @@ export async function checkinDevice(scope: DeviceScope, info: AgentInfo, now = n
     minIntervalMs: MIN_BEAT_INTERVAL_MS,
     ttlSec: DAY,
   });
+  const prev = parseAgent(r.prev);
   return { limited: r.limited, first: r.first, storedAgentVersion: prev?.info.agentVersion ?? null };
 }
 
@@ -336,14 +336,47 @@ export async function forgetDevice(scope: DeviceScope): Promise<void> {
   await Promise.all([k.devAgent(scope), k.devCmdLegacy(scope)].map((key) => live().del(key)));
 }
 
-/** An enrollment code handed to a Pi still on the legacy (display-id)
- *  route, so an existing screen enrols itself. Read once. */
-export async function setLegacyEnrollCode(scope: Scope, code: string): Promise<void> {
-  await live().set(k.legacyEnroll(scope), code, 15 * 60);
+/**
+ * An enrollment code handed to a Pi still on the legacy (display-id)
+ * route, so an existing screen enrols itself. The slot lives three
+ * minutes (the next check-in is within one) and is bound to the hostname
+ * and model the device last reported, so a stranger who knows the
+ * display id and races the real agent gets nothing unless they also know
+ * those; a v1 agent (which would discard the code) is never handed it.
+ */
+export interface LegacyEnrollSlot {
+  code: string;
+  hostname: string | null;
+  model: string | null;
 }
 
-export async function takeLegacyEnrollCode(scope: Scope): Promise<string | null> {
-  return live().getdel(k.legacyEnroll(scope));
+export const LEGACY_ENROLL_TTL_SEC = 3 * 60;
+
+export async function setLegacyEnrollCode(scope: Scope, slot: LegacyEnrollSlot): Promise<void> {
+  await live().set(k.legacyEnroll(scope), JSON.stringify(slot), LEGACY_ENROLL_TTL_SEC);
+}
+
+export async function peekLegacyEnrollSlot(scope: Scope): Promise<LegacyEnrollSlot | null> {
+  const raw = await live().get(k.legacyEnroll(scope));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as LegacyEnrollSlot;
+  } catch {
+    return null;
+  }
+}
+
+/** Hand the code over if the check-in matches the binding; burns the slot. */
+export async function takeLegacyEnrollCode(scope: Scope, checkin: { hostname?: string; model?: string; agentVersion?: string }): Promise<string | null> {
+  const slot = await peekLegacyEnrollSlot(scope);
+  if (!slot) return null;
+  const major = Number((checkin.agentVersion ?? '0').split('.')[0]);
+  if (!(major >= 2)) return null;
+  if (slot.hostname && checkin.hostname !== slot.hostname) return null;
+  if (slot.model && checkin.model !== slot.model) return null;
+  const raw = await live().getdel(k.legacyEnroll(scope));
+  if (!raw) return null;
+  return slot.code;
 }
 
 // ─── Player error bursts and the open-outage flag ───────────────────────────

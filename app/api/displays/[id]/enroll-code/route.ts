@@ -5,7 +5,7 @@ import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 import { logAudit } from '@/lib/auth/session';
 import { mintEnrollCode } from '@/lib/devices/enroll';
-import { setLegacyEnrollCode } from '@/lib/live/state';
+import { getAgentLive, setLegacyEnrollCode } from '@/lib/live/state';
 
 /**
  * POST /api/displays/[id]/enroll-code
@@ -39,7 +39,15 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   const by = session?.user?.email ?? null;
   const { code, expiresAt } = await mintEnrollCode({ tenantId: tenant.id, displayId: display.id, deviceName, by, deviceId });
   if (body.viaAgent === true) {
-    await setLegacyEnrollCode({ tenantId: tenant.id, id: display.id }, code);
+    // Bind the hand-over to the Pi as it last reported itself, and refuse
+    // unless it is already running agent v2 (v1 would discard the code).
+    const scope = { tenantId: tenant.id, id: display.id };
+    const agent = await getAgentLive(scope);
+    const major = Number((agent?.info.agentVersion ?? '0').split('.')[0]);
+    if (!agent || !(major >= 2)) {
+      return Response.json({ error: 'Update the Pi agent to v2 first (Update Pi agent), then enrol.' }, { status: 409 });
+    }
+    await setLegacyEnrollCode(scope, { code, hostname: agent.info.hostname ?? null, model: agent.info.model ?? null });
   }
   await logAudit({
     tenantId: tenant.id,

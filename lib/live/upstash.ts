@@ -70,7 +70,7 @@ return {0, prev, reload and 1 or 0, gets}
 /**
  * One command per agent check-in. KEYS: agent hash, command key, then keys
  * to GET. ARGV: now, min interval ms, info json, ttl seconds. Returns
- * [limited, first, command, gets].
+ * [limited, first, command, gets, prevPairs].
  */
 const CHECKIN_SCRIPT = `
 local prev = redis.call('HGETALL', KEYS[1])
@@ -82,12 +82,12 @@ end
 local gets = {}
 for i = 3, #KEYS do gets[#gets+1] = redis.call('GET', KEYS[i]) end
 if prevSeen and (now - prevSeen) < tonumber(ARGV[2]) then
-  return {1, 0, false, gets}
+  return {1, 0, false, gets, prev}
 end
 redis.call('HSET', KEYS[1], 'lastSeen', ARGV[1], 'info', ARGV[3])
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
 local cmd = redis.call('GETDEL', KEYS[2])
-return {0, (#prev == 0) and 1 or 0, cmd, gets}
+return {0, (#prev == 0) and 1 or 0, cmd, gets, prev}
 `;
 
 export class UpstashStore implements LiveStore {
@@ -173,12 +173,24 @@ export class UpstashStore implements LiveStore {
       [req.agentKey, req.cmdKey, ...req.getKeys],
       [String(req.now), String(req.minIntervalMs), req.info, String(req.ttlSec)],
     )) as unknown[];
-    const [limited, first, command, gets] = r;
+    const [limited, first, command, gets, prev] = r;
     return {
       limited: Number(limited) === 1,
       first: Number(first) === 1,
       command: str(command),
       gets: (Array.isArray(gets) ? gets : []).map(str),
+      prev: pairsToFields(prev),
     };
+  }
+  async listAppend(key: string, value: string, max: number, ttlSec: number) {
+    const p = this.redis.pipeline();
+    p.rpush(key, value);
+    p.ltrim(key, -max, -1);
+    p.expire(key, ttlSec);
+    await p.exec();
+  }
+  async listAll(key: string) {
+    const rows = await this.redis.lrange<string>(key, 0, -1);
+    return (rows ?? []).map((v) => String(v));
   }
 }

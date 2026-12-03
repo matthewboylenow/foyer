@@ -27,6 +27,7 @@ describe('device credentials', () => {
     expect(verifyCredential('agent', t.replace('.1.', '.2.'))).toBeNull();
     expect(verifyCredential('agent', 'nope')).toBeNull();
     expect(verifyCredential('agent', `${id}.0.abc`)).toBeNull();
+    for (const bad of ['01', '1e0', '0x1', ' 1', '+1']) expect(verifyCredential('agent', issueCredential('agent', id, 1).replace('.1.', `.${bad}.`))).toBeNull();
     expect(verifyCredential('agent', null)).toBeNull();
     expect(verifyCredential('agent', 'x'.repeat(300))).toBeNull();
   });

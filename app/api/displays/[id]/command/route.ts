@@ -6,6 +6,7 @@ import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 import { logAudit } from '@/lib/auth/session';
 import { isAgentCommand, queueCommand } from '@/lib/fleet';
+import { requestReload } from '@/lib/live/state';
 
 /**
  * POST /api/displays/[id]/command   Body: { command: 'reboot' | 'reload' | 'screenshot' | 'update' }
@@ -26,13 +27,15 @@ export async function POST(
   const { id } = await params;
   const tenant = await getCurrentTenant();
   const body = (await req.json().catch(() => ({}))) as { command?: unknown };
-  if (!isAgentCommand(body.command)) {
+  // Display-level commands are the simple ones; rotate (needs degrees) and
+  // enroll (needs a code) are per device.
+  if (!isAgentCommand(body.command) || body.command === 'rotate' || body.command === 'enroll') {
     return Response.json({ error: 'Unknown command' }, { status: 400 });
   }
   const command = body.command;
 
   const display = await db.query.displays.findFirst({ where: eq(displays.id, id) });
-  if (!display || (tenant && display.tenantId !== tenant.id)) {
+  if (!tenant || !display || display.tenantId !== tenant.id) {
     return Response.json({ error: 'Not found' }, { status: 404 });
   }
 
@@ -41,11 +44,12 @@ export async function POST(
   // the legacy agent and for browser reloads.
   const enrolled = await db.query.devices.findMany({ where: eq(devices.displayId, display.id) });
   const pis = enrolled.filter((dv) => dv.kind === 'pi');
-  if (pis.length > 0 && body.command !== 'enroll') {
+  if (pis.length > 0) {
     await Promise.all(pis.map((dv) => queueDeviceCommand({ tenantId: dv.tenantId, deviceId: dv.id }, command, by)));
-    if (body.command === 'reload') await queueCommand(display, body.command, by); // browser players on the same display too
+    // Browser players on the same display reload via the heartbeat flag.
+    if (command === 'reload') await requestReload({ tenantId: display.tenantId, id: display.id });
   } else {
-    await queueCommand(display, body.command, by);
+    await queueCommand(display, command, by);
   }
 
   if (tenant) {
