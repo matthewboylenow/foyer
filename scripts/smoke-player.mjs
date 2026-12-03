@@ -68,6 +68,9 @@ const playlist = {
     slide('contain', 'parish_identity', {
       templateType: 'parish_identity', headline: 'Contain', subline: '', bgVideoFit: 'contain', bgVideoMediaId: 'v',
     }, { resolvedMedia: { bgVideoUrl: '/media/hero-2026-landscape.mp4' } }),
+    slide('badimage', 'general', {
+      templateType: 'general', headline: 'Broken picture', meta: 'This slide must be skipped', body: '<p>Its background image does not exist.</p>', textMode: 'dark', bgImageMediaId: 'x',
+    }, { resolvedMedia: { bgImageUrl: '/media/does-not-exist.jpg' } }),
     slide('intentions', 'mass_schedule', {
       templateType: 'mass_schedule', weekendLabel: 'Weekend of November 21 / 22',
       weekendRows: [{ timeLabel: '5:00PM', intention: 'A' }], weekdayRows: [{ timeLabel: 'Nov 23', intention: 'B' }],
@@ -92,9 +95,17 @@ const page = await browser.newPage({ viewport: { width: Number(vw), height: Numb
 const problems = [];
 let heartbeats = 0;
 page.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
+let offlinePhase = false;
 page.on('console', (m) => {
-  if (m.type() === 'error' && !/favicon/i.test(m.text())) problems.push(`console.error: ${m.text().slice(0, 200)}`);
+  if (m.type() !== 'error') return;
+  const where = m.location()?.url ?? '';
+  // Expected: the deliberately missing image (and its optimizer URL), and
+  // network failures while we test the offline reload.
+  if (/favicon|does-not-exist/i.test(m.text() + ' ' + where)) return;
+  if (offlinePhase && /ERR_INTERNET_DISCONNECTED|Failed to fetch|net::/i.test(m.text())) return;
+  problems.push(`console.error: ${m.text().slice(0, 200)} (${where.slice(0, 120)})`);
 });
+let mediaBanReports = 0;
 await page.route(`**/api/display/${DISPLAY_ID}/heartbeat`, (route) => {
   heartbeats++;
   route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, version: 'smoke-v1', reload: false }) });
@@ -104,7 +115,9 @@ await page.route((u) => u.pathname === `/api/display/${DISPLAY_ID}`, (route) =>
 );
 await page.route('**/api/errors', async (route) => {
   const body = route.request().postData() ?? '';
-  problems.push(`player reported an error: ${body.slice(0, 300)}`);
+  // The one report we expect: the slide with the missing image was skipped.
+  if (/Slide media failed to load/.test(body) && /does-not-exist/.test(body)) mediaBanReports++;
+  else problems.push(`player reported an error: ${body.slice(0, 300)}`);
   route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
 });
 
@@ -155,6 +168,36 @@ const videoOk = await page.evaluate(() => {
 if (!videoOk) problems.push('no <video> element mounted for the background loop');
 else if (videoOk.error) problems.push(`background video failed: ${videoOk.error}`);
 else if (videoOk.readyState < 2) problems.push(`background video never loaded (readyState ${videoOk.readyState}; is this browser able to decode H.264?)`);
+if (mediaBanReports < 1) problems.push('the slide with the missing background image was never reported and skipped');
+if (mediaBanReports > 2) problems.push(`the missing image was reported ${mediaBanReports} times (expected once per session)`);
+
+// Offline: the service worker must serve the page shell with the network
+// gone, and the player must come back from its cached playlist. A kiosk
+// after a power cut, before the router is up, is exactly this.
+{
+  const swState = await page.evaluate(async () => {
+    if (!('serviceWorker' in navigator)) return 'unsupported';
+    const reg = await Promise.race([navigator.serviceWorker.ready, new Promise((r) => setTimeout(() => r(null), 15_000))]);
+    return reg ? (navigator.serviceWorker.controller ? 'controlling' : 'registered') : 'none';
+  });
+  if (swState === 'none' || swState === 'unsupported') problems.push(`service worker not registered (${swState})`);
+  await page.unroute(`**/api/display/${DISPLAY_ID}/heartbeat`);
+  await page.unroute((u) => u.pathname === `/api/display/${DISPLAY_ID}`);
+  offlinePhase = true;
+  await page.context().setOffline(true);
+  try {
+    await page.reload({ waitUntil: 'load', timeout: 30_000 });
+    const url = page.url();
+    if (/^chrome-error:/.test(url)) problems.push(`offline reload showed a browser error page (${url})`);
+    const canvas = await page.waitForSelector('[data-canvas]', { timeout: 20_000 }).catch(() => null);
+    if (!canvas) problems.push('offline reload did not bring the cached playlist back (no [data-canvas])');
+    const text = await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').trim().slice(0, 80));
+    if (/Application error|This site can.t be reached|ERR_/i.test(text)) problems.push(`offline reload showed an error page: ${text}`);
+  } catch (e) {
+    problems.push(`offline reload failed: ${e.message.split('\n')[0]}`);
+  }
+  await page.context().setOffline(false);
+}
 
 // One off-aspect viewport too (a portrait playlist on a landscape panel),
 // so the centring and letterboxing arithmetic is exercised, not just the

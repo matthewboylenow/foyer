@@ -299,3 +299,11 @@
 .indeterminate-bar {
   animation: indeterminate-bar 1.6s ease-in-out infinite;
 }
+
+/* The display route never shows a pointer: not over video controls, not
+   over an iframe, not after a mouse wiggle on a kiosk. Scoped to the
+   display layout so the admin keeps its cursor. */
+.foyer-display,
+.foyer-display * {
+  cursor: none !important;
+}

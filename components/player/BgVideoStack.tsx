@@ -8,6 +8,8 @@ interface BgVideoStackProps {
   activeUrl: string | null;
   /** How the active video sits in the frame; from the slide's content. */
   fit?: 'cover' | 'contain';
+  /** The active video's clock stopped and a reload of the element did not help. */
+  onStuck?: (url: string) => void;
 }
 
 /**
@@ -22,7 +24,7 @@ interface BgVideoStackProps {
  * frames fills the rest of the screen (see BlurFill) so nothing reads as
  * a small band in the middle.
  */
-export function BgVideoStack({ urls, activeUrl, fit = 'cover' }: BgVideoStackProps) {
+export function BgVideoStack({ urls, activeUrl, fit = 'cover', onStuck }: BgVideoStackProps) {
   const [els, setEls] = useState<Record<string, HTMLVideoElement | null>>({});
   const register = useCallback((url: string, el: HTMLVideoElement | null) => {
     setEls((prev) => (prev[url] === el ? prev : { ...prev, [url]: el }));
@@ -32,7 +34,7 @@ export function BgVideoStack({ urls, activeUrl, fit = 'cover' }: BgVideoStackPro
     <div className="absolute inset-0 overflow-hidden pointer-events-none">
       {fit === 'contain' && activeUrl && <BlurFill video={els[activeUrl] ?? null} />}
       {urls.map((url) => (
-        <BgVideoEl key={url} url={url} active={url === activeUrl} fit={fit} onElement={register} />
+        <BgVideoEl key={url} url={url} active={url === activeUrl} fit={fit} onElement={register} onStuck={onStuck} />
       ))}
     </div>
   );
@@ -43,13 +45,44 @@ function BgVideoEl({
   active,
   fit,
   onElement,
+  onStuck,
 }: {
   url: string;
   active: boolean;
   fit: 'cover' | 'contain';
   onElement: (url: string, el: HTMLVideoElement | null) => void;
+  onStuck?: (url: string) => void;
 }) {
   const ref = useRef<HTMLVideoElement | null>(null);
+  const onStuckRef = useRef(onStuck);
+  onStuckRef.current = onStuck;
+
+  // Stall check: while active and supposedly playing, currentTime must move
+  // between ten-second checks. Two still checks → reload the element and
+  // play again; two more → tell the player (which reloads the page).
+  useEffect(() => {
+    if (!active) return;
+    let last = -1;
+    let still = 0;
+    const t = setInterval(() => {
+      const el = ref.current;
+      if (!el || el.paused || el.ended || el.readyState < 2) return;
+      if (el.currentTime === last) {
+        still += 1;
+        if (still === 2) {
+          el.load();
+          void el.play().catch(() => {});
+        } else if (still >= 4) {
+          still = 0;
+          onStuckRef.current?.(url);
+        }
+      } else {
+        still = 0;
+      }
+      last = el.currentTime;
+    }, 10_000);
+    return () => clearInterval(t);
+  }, [active, url]);
 
   // Hand the element up once per mount. (An inline callback ref here
   // re-ran on every render, detaching and reattaching, and each pass set

@@ -12,6 +12,8 @@ interface SlideFrameProps {
   enterMs?: number;
   exitMs?: number;
   onDone: () => void;
+  /** An <img> inside the slide failed to load (capture phase; these events do not bubble). */
+  onResourceError?: (url: string) => void;
 }
 
 export function SlideFrame({
@@ -21,9 +23,24 @@ export function SlideFrame({
   enterMs = 1200,
   exitMs = 500,
   onDone,
+  onResourceError,
 }: SlideFrameProps) {
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
+  const onResourceErrorRef = useRef(onResourceError);
+  onResourceErrorRef.current = onResourceError;
+  const frameRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = frameRef.current;
+    if (!el) return;
+    const handler = (e: Event) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.tagName === 'IMG') onResourceErrorRef.current?.((t as HTMLImageElement).currentSrc || (t as HTMLImageElement).src);
+    };
+    el.addEventListener('error', handler, true);
+    return () => el.removeEventListener('error', handler, true);
+  }, []);
 
   useEffect(() => {
     const totalMs = enterMs + holdMs;
@@ -32,11 +49,13 @@ export function SlideFrame({
   }, [slideId, enterMs, holdMs]);
 
   return (
-    <AnimatePresence mode="sync">
-      <SlideLayer key={slideId} enterMs={enterMs} exitMs={exitMs}>
-        {children}
-      </SlideLayer>
-    </AnimatePresence>
+    <div ref={frameRef} className="absolute inset-0">
+      <AnimatePresence mode="sync">
+        <SlideLayer key={slideId} enterMs={enterMs} exitMs={exitMs}>
+          {children}
+        </SlideLayer>
+      </AnimatePresence>
+    </div>
   );
 }
 

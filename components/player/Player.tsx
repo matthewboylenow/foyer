@@ -8,6 +8,8 @@ import { BgVideoStack } from './BgVideoStack';
 import { FitCanvas } from './FitCanvas';
 import { ManifestTheme } from './ManifestTheme';
 import type { ManifestTheme as Theme } from '@/lib/manifest/build';
+import { precacheMedia } from '@/lib/player/sw-client';
+import { mediaUrlsOf } from '@/lib/player/media';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
@@ -43,6 +45,8 @@ type ApiResponse = {
   /** From the server: when to beat slowly (overnight). */
   quietHours?: { from: number; to: number; tz: string; heartbeatSec: number } | null;
   slides: PlayerSlide[];
+  /** Every media URL the slides reference (lib/manifest/build.ts). */
+  media?: { url: string }[] | null;
   /** Manifest version (lib/manifest/pointer.ts). */
   version?: string | null;
   /** Tenant theme shipped with the manifest (lib/manifest/build.ts). */
@@ -81,6 +85,11 @@ async function fetchPlaylist(displayId: string, knownVersion: string | null, ini
 
 const HEARTBEAT_MS = 60_000;
 const POLL_INTERVAL_MS = 15 * 60_000;
+/** How long a new playlist may take to get its media cached before we give
+ *  up on it for now and keep playing the one we have. */
+const MEDIA_READY_MS = 90_000;
+/** After a playlist's media failed to cache, how long before trying it again. */
+const HOLD_RETRY_MS = 10 * 60_000;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function loadFromCache(displayId: string): ApiResponse | null {
@@ -154,6 +163,10 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   const quietRef = useRef<ApiResponse['quietHours']>(null);
   const lastBeatRef = useRef(0);
   const [theme, setTheme] = useState<Theme | null>(null);
+  // A playlist whose media could not be cached: held back until `until`
+  // (last-known-good keeps playing). Reported once per version.
+  const holdRef = useRef<{ version: string | null; until: number } | null>(null);
+  const watchdogMissesRef = useRef(0);
   // Mirror of `slides` for callbacks that shouldn't re-subscribe on change.
   const slidesRef = useRef<PlayerSlide[]>([]);
   slidesRef.current = slides;
@@ -211,6 +224,9 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         if (data) {
           if (data.slides.length > 0) {
             saveToCache(displayId, data);
+            // Nothing to lose on a first load: show it now, cache its media
+            // in the background so a later offline reload has everything.
+            void precacheMedia(mediaUrlsOf(data), MEDIA_READY_MS);
             versionRef.current = data.version ?? null;
             quietRef.current = data.quietHours ?? null;
             setTheme(data.theme ?? null);
@@ -245,8 +261,30 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   // Fetch the playlist and queue any change for the next loop boundary.
   const refetch = useCallback(async () => {
     try {
+      const hold = holdRef.current;
+      if (hold && Date.now() < hold.until) return;
       const data = await fetchPlaylist(displayId, versionRef.current);
       if (!data) return;
+      // Last-known-good: a new playlist goes on screen only once every
+      // media file it needs is in the cache. If some cannot be fetched in
+      // time, keep playing what we have, say so once, and try again later.
+      if (slidesHaveChanged(slidesRef.current, data.slides)) {
+        const failed = await precacheMedia(mediaUrlsOf(data), MEDIA_READY_MS);
+        if (failed && failed.length > 0) {
+          const v = data.version ?? null;
+          if (!hold || hold.version !== v) {
+            reportError({
+              source: 'player',
+              message: `Holding playlist ${v ?? '(unversioned)'}: ${failed.length} media file${failed.length === 1 ? '' : 's'} not ready`,
+              displayId,
+              context: { version: v, failed: failed.slice(0, 10) },
+            });
+          }
+          holdRef.current = { version: v, until: Date.now() + HOLD_RETRY_MS };
+          return;
+        }
+      }
+      holdRef.current = null;
       versionRef.current = data.version ?? null;
       quietRef.current = data.quietHours ?? null;
       setTheme((prev) => (JSON.stringify(prev) === JSON.stringify(data.theme ?? null) ? prev : (data.theme ?? null)));
@@ -318,9 +356,13 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     }
   }, [currentIndex, pool]);
 
-  // Watchdog: reload page if slide doesn't advance in 3× its expected duration
+  // Watchdog: a slide must hand over within 3× its expected duration. The
+  // first miss forces the advance and reports; a second miss in a row
+  // reloads the page. Single-slide (static) content has nothing to
+  // advance, so the check is off there; the video stall check in
+  // BgVideoStack still runs.
   useEffect(() => {
-    if (pool.length === 0) return;
+    if (pool.length <= 1) return;
     const current = pool[currentIndex];
     if (!current) return;
     const expected =
@@ -328,18 +370,41 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       3 *
       1000;
     const watchdog = setTimeout(() => {
-      console.warn('Watchdog: slide did not advance — reloading');
+      watchdogMissesRef.current += 1;
+      const misses = watchdogMissesRef.current;
+      console.warn(`Watchdog: slide did not advance (miss ${misses})`);
       reportError({
         source: 'player',
-        message: 'Watchdog reload — slide did not advance in 3× expected duration',
+        message: misses >= 2 ? 'Watchdog reload — slides stopped advancing' : 'Watchdog — slide did not advance in 3× expected duration; forced the next slide',
         displayId,
         slideId: current.id,
-        context: { templateType: current.templateType, expectedMs: expected },
+        context: { templateType: current.templateType, expectedMs: expected, misses },
       });
-      reloadPlayer();
+      if (misses >= 2) reloadPlayer();
+      else handleSlideDoneRef.current();
     }, expected);
     return () => clearTimeout(watchdog);
   }, [currentIndex, pool, displayId]);
+
+  const handleSlideDoneRef = useRef<() => void>(() => {});
+
+  const onVideoStuck = useCallback(
+    (url: string) => {
+      reportError({ source: 'player', message: 'Watchdog reload — background video stopped playing', displayId, context: { url } });
+      reloadPlayer();
+    },
+    [displayId],
+  );
+
+  const onResourceError = useCallback(
+    (url: string) => {
+      const id = currentSlideIdRef.current;
+      if (!id || id === FALLBACK_SLIDE.id) return;
+      reportError({ source: 'player', message: 'Slide media failed to load; slide skipped for this session', displayId, slideId: id, context: { url } });
+      banSlide(id);
+    },
+    [displayId, banSlide],
+  );
 
   // Nightly reload at 3 AM Eastern
   useEffect(() => {
@@ -437,6 +502,12 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     });
   }, [pool.length, slides, bannedIds]);
 
+  handleSlideDoneRef.current = handleSlideDone;
+  const onSlideDone = useCallback(() => {
+    watchdogMissesRef.current = 0;
+    handleSlideDone();
+  }, [handleSlideDone]);
+
   // If a slide gets banned mid-cycle, drop it from the live pool too so the
   // rotation doesn't bring it back this cycle.
   useEffect(() => {
@@ -490,11 +561,12 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     <div className="relative w-full h-full bg-navy-900">
       <ManifestTheme theme={theme} />
       <FitCanvas orientation={orientation}>
-        <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} />
+        <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} onStuck={onVideoStuck} />
         <SlideFrame
           slideId={`${current.id}-${currentIndex}`}
           holdMs={holdMs}
-          onDone={handleSlideDone}
+          onDone={onSlideDone}
+          onResourceError={onResourceError}
         >
           <SlideErrorBoundary
             displayId={displayId}

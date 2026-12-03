@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Foyer kiosk installer for Raspberry Pi (v2)
+# Foyer kiosk installer for Raspberry Pi (v2.1)
 # ==========================================
 #
 # Turns a Raspberry Pi running Raspberry Pi OS 64-bit (Lite or Desktop,
@@ -260,13 +260,18 @@ FLAGS=(
 # but exits immediately on others; set FOYER_OZONE_WAYLAND=1 in foyer.env to try it.
 [[ -n "${WAYLAND_DISPLAY:-}" && "${FOYER_OZONE_WAYLAND:-0}" == "1" ]] && FLAGS+=(--ozone-platform=wayland)
 
-# Don't hand Chromium a URL it can't reach — after a power cut the Pi is
-# often up before the Wi-Fi/router is. Wait (black screen) until Foyer
-# answers, then launch; same again if Chromium ever exits.
+# After a power cut the Pi is often up before the Wi-Fi/router is. Once the
+# player's service worker has been installed in this profile, Chromium can
+# start the cached page without any network, so wait at most 20 s and go;
+# before that first install (a brand-new Pi) wait until Foyer answers, or a
+# browser error page would be the first thing on the wall.
 wait_for_foyer() {
   local n=0
-  until curl -fsS --max-time 5 -o /dev/null "$FOYER_URL/api/display/$FOYER_DISPLAY_ID"; do
+  until curl -fsSL --max-time 5 -o /dev/null "$FOYER_URL/api/display/$FOYER_DISPLAY_ID"; do
     n=$((n + 1)); [[ $n -eq 1 || $((n % 12)) -eq 0 ]] && echo "$(date -Is) waiting for $FOYER_URL (network?)" >>"$LOG"
+    if [[ $n -ge 4 && -d "$PROFILE/Default/Service Worker/Database" ]]; then
+      echo "$(date -Is) starting offline from the cached player" >>"$LOG"; return 0
+    fi
     sleep 5
   done
 }

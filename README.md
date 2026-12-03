@@ -293,6 +293,22 @@ and set it only in Vercel). Device settings that must survive updates
 which the updater never writes. `PLAYER_KEY_SECRET` and `AGENT_KEY_SECRET`
 are optional; without them both are derived from `AUTH_SECRET`.
 
+**Offline playback.** The display page registers a service worker
+(`/sw.js`, built per deploy) that keeps the page shell, the app's static
+files, the manifests it has seen, media and fonts. With the network gone a
+kiosk reloads from the cache and plays its last playlist; a brand-new Pi
+with no cache yet shows a quiet navy "waiting for the network" page that
+retries on its own, never a browser error page. A newly published playlist
+goes on screen only once every media file it needs is cached
+(last-known-good); if something cannot be fetched within 90 s the old
+playlist keeps playing, one error report names the files, and it is tried
+again ten minutes later. A slide whose image fails to load is skipped for
+the session and reported once. If the player page crashes three times in
+ten minutes it drops the service worker and caches before reloading, so a
+bad cached build cannot loop. The kiosk launcher (installer v2.1, agent
+2.1.0: use "Update Pi agent") starts Chromium after 20 s without network
+once a service worker exists in the profile.
+
 **Manifests and the pointer.** `t:<tenant>:pub` in the live store is the
 only thing that says which snapshot the screens are on; if it is ever lost
 it is rebuilt from the newest snapshot on the next request, and the hourly

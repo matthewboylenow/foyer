@@ -24,7 +24,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.0.0"
+AGENT_VERSION="2.1.0"
 
 ETC=/etc/foyer
 VAR=/var/lib/foyer

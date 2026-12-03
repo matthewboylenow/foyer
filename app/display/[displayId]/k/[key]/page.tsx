@@ -1,6 +1,7 @@
 import { Player } from '@/components/player/Player';
 import { PlayerBoundary } from '@/components/player/PlayerBoundary';
 import { StaticTheme } from '@/components/player/StaticTheme';
+import { ServiceWorkerRegistration } from '@/components/player/ServiceWorkerRegistration';
 import { CleanUrl } from '@/components/player/CleanUrl';
 
 export const dynamic = 'force-dynamic';
@@ -22,6 +23,7 @@ export default async function KeyedDisplayPage({
   return (
     <StaticTheme>
       <CleanUrl to={`/display/${displayId}`} />
+      <ServiceWorkerRegistration />
       <PlayerBoundary displayId={displayId}>
         <Player displayId={displayId} playerKey={key} />
       </PlayerBoundary>
