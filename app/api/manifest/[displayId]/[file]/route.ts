@@ -1,5 +1,7 @@
 import { getManifestText, isVersionString } from '@/lib/manifest/build';
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * GET /api/manifest/<displayId>/<version>.json
  *
@@ -12,11 +14,11 @@ import { getManifestText, isVersionString } from '@/lib/manifest/build';
 export async function GET(_req: Request, { params }: { params: Promise<{ displayId: string; file: string }> }) {
   const { displayId, file } = await params;
   const version = file.endsWith('.json') ? file.slice(0, -5) : file;
-  if (!isVersionString(version)) return new Response('Not found', { status: 404 });
+  if (!isVersionString(version) || !UUID.test(displayId)) return new Response('Not found', { status: 404 });
   const text = await getManifestText(version);
   // The version hash covers the display id, so a manifest requested under
   // another display's URL is somebody guessing; 404 rather than leak it.
-  if (text && !text.includes(`"displayId":${JSON.stringify(displayId)}`)) {
+  if (text && !text.startsWith(`{"version":${JSON.stringify(version)},"displayId":${JSON.stringify(displayId)}`)) {
     return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
   }
   if (!text) {

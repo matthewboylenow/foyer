@@ -31,6 +31,9 @@ export default auth((req: NextRequest & { auth: unknown }) => {
     const isProtectedApi =
       pathname.startsWith('/api/') &&
       !pathname.startsWith('/api/display') &&
+      // The immutable playlist manifests the player fetches (public, like
+      // the display page; the URL is a content hash).
+      !pathname.startsWith('/api/manifest') &&
       !pathname.startsWith('/api/auth') &&
       !pathname.startsWith('/api/otp') &&
       !pathname.startsWith('/api/errors') &&

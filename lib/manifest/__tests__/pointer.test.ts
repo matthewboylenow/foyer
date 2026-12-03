@@ -1,21 +1,39 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { MemoryStore } from '@/lib/live/store';
 import { setLiveStore } from '@/lib/live';
-import { boundariesOf, boundaryAt, nextBoundaryAfter, versionDocFor, versionOf, canonicalDoc, setPubRecord, getPubRecord, getPubHistory, rollbackPub, touchPubSettings, type PubRecord } from '../pointer';
+import { boundariesOf, boundaryAt, nextBoundaryAfter, versionDocFor, versionOf, canonicalDoc, setPubRecord, getPubRecord, getPubHistory, rollbackPub, touchPubSettings, repairPubRecord, MANIFEST_SCHEMA, quietSpec, type PubRecord } from '../pointer';
+import { live } from '@/lib/live';
 
 const snapshots: Record<string, { id: string; tenantId: string; publishedAt: Date; publishedBy: string | null; reason: string; slides: unknown[] }> = {};
+const neonCalls: string[] = [];
+const settingsRow = { updatedAt: new Date('2026-12-01T00:00:00Z') };
+// The mock resolves the where clause the way pointer.ts builds it: an
+// `eq(playlistSnapshots.id, X)` carries X as its only string param, an
+// `eq(playlistSnapshots.tenantId, T)` carries T. We look at the params.
+function paramsOf(where: unknown): string[] {
+  const out: string[] = [];
+  const walk = (n: unknown) => {
+    if (!n || typeof n !== 'object') return;
+    if (Array.isArray(n)) return n.forEach(walk);
+    const o = n as Record<string, unknown>;
+    if ('value' in o && typeof o.value === 'string' && 'encoder' in o) out.push(o.value);
+    if ('queryChunks' in o) walk(o.queryChunks);
+  };
+  walk(where);
+  return out;
+}
 vi.mock('@/lib/db/client', () => ({
   db: {
     query: {
       playlistSnapshots: {
-        findFirst: async () => {
-          // The mock cannot see the where clause; return the newest unless a specific id was asked via our side channel.
-          const want = (globalThis as { __wantSnap?: string }).__wantSnap;
-          if (want) return snapshots[want];
-          return Object.values(snapshots).sort((a, b) => b.publishedAt.getTime() - a.publishedAt.getTime())[0];
+        findFirst: async (q: { where?: unknown; orderBy?: unknown }) => {
+          neonCalls.push('snapshots');
+          const [param] = paramsOf(q.where);
+          if (q.orderBy) return Object.values(snapshots).filter((s) => s.tenantId === param).sort((a, b) => b.publishedAt.getTime() - a.publishedAt.getTime())[0] ?? null;
+          return snapshots[param] ?? null;
         },
       },
-      settings: { findFirst: async () => ({ updatedAt: new Date('2026-12-01T00:00:00Z') }) },
+      settings: { findFirst: async () => { neonCalls.push('settings'); return settingsRow; } },
     },
   },
 }));
@@ -27,7 +45,8 @@ describe('publication pointer', () => {
   beforeEach(() => {
     setLiveStore(new MemoryStore());
     for (const k of Object.keys(snapshots)) delete snapshots[k];
-    (globalThis as { __wantSnap?: string }).__wantSnap = undefined;
+    neonCalls.length = 0;
+    settingsRow.updatedAt = new Date('2026-12-01T00:00:00Z');
   });
 
   it('collects boundaries from active dated slides only, sorted and unique', () => {
@@ -63,14 +82,21 @@ describe('publication pointer', () => {
     expect(versionOf(versionDocFor({ ...display, id: '22222222-2222-4222-8222-222222222222' }, pub, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, settingsUpdatedAt: 'b' }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, snapshotId: 's2' }, new Date()))).not.toBe(base);
-    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0 }));
+    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ schema: MANIFEST_SCHEMA, snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0, quiet: quietSpec() }));
+    // The builder's output shape and the quiet-hours policy are inputs too.
+    expect(versionOf({ ...versionDocFor(display, pub, new Date()), schema: MANIFEST_SCHEMA + 1 })).not.toBe(base);
+    expect(versionOf({ ...versionDocFor(display, pub, new Date()), quiet: '22-7' })).not.toBe(base);
   });
 
-  it('set, get, history and rollback; a missing pointer is rebuilt from Neon', async () => {
-    snapshots.a = { id: 'a', tenantId: 't', publishedAt: new Date('2026-12-01T00:00:00Z'), publishedBy: 'matt', reason: 'manual', slides: [] };
-    snapshots.b = { id: 'b', tenantId: 't', publishedAt: new Date('2026-12-02T00:00:00Z'), publishedBy: 'mcp', reason: 'mcp', slides: [{ active: true, scheduleType: 'dated', startAt: '2026-12-24T00:00:00Z', endAt: null }] };
-    const ra: PubRecord = { snapshotId: 'a', publishedAt: '2026-12-01T00:00:00.000Z', publishedBy: 'matt', reason: 'manual', settingsUpdatedAt: '2026-12-01T00:00:00.000Z', boundaries: [] };
-    const rb: PubRecord = { ...ra, snapshotId: 'b', publishedAt: '2026-12-02T00:00:00.000Z', publishedBy: 'mcp', reason: 'mcp', boundaries: [new Date('2026-12-24T00:00:00Z').getTime()] };
+  const snapA = { id: 'a', tenantId: 't', publishedAt: new Date('2026-12-01T00:00:00Z'), publishedBy: 'matt', reason: 'manual', slides: [] };
+  const snapB = { id: 'b', tenantId: 't', publishedAt: new Date('2026-12-02T00:00:00Z'), publishedBy: 'mcp', reason: 'mcp', slides: [{ active: true, scheduleType: 'dated', startAt: '2026-12-24T00:00:00Z', endAt: null }] };
+  const ra: PubRecord = { snapshotId: 'a', publishedAt: '2026-12-01T00:00:00.000Z', publishedBy: 'matt', reason: 'manual', settingsUpdatedAt: '2026-12-01T00:00:00.000Z', boundaries: [] };
+  const rb: PubRecord = { ...ra, snapshotId: 'b', publishedAt: '2026-12-02T00:00:00.000Z', publishedBy: 'mcp', reason: 'mcp', boundaries: [new Date('2026-12-24T00:00:00Z').getTime()] };
+
+  it('set, get, history, settings touch; a missing pointer is rebuilt from the newest snapshot of that tenant', async () => {
+    snapshots.a = snapA;
+    snapshots.b = snapB;
+    snapshots.z = { ...snapB, id: 'z', tenantId: 'other', publishedAt: new Date('2026-12-09T00:00:00Z') };
     await setPubRecord('t', ra);
     await setPubRecord('t', rb);
     expect((await getPubRecord('t'))?.snapshotId).toBe('b');
@@ -78,16 +104,74 @@ describe('publication pointer', () => {
     await touchPubSettings('t', new Date('2026-12-03T00:00:00Z'));
     expect((await getPubRecord('t'))?.settingsUpdatedAt).toBe('2026-12-03T00:00:00.000Z');
 
-    (globalThis as { __wantSnap?: string }).__wantSnap = 'a';
-    const back = await rollbackPub('t');
-    expect(back?.snapshotId).toBe('a');
-    expect((await getPubRecord('t'))?.snapshotId).toBe('a');
-    expect((await getPubHistory('t')).map((r) => r.snapshotId)).toEqual(['b', 'a']);
-
-    // Lost pointer: rebuilt from the newest snapshot.
-    (globalThis as { __wantSnap?: string }).__wantSnap = undefined;
     setLiveStore(new MemoryStore());
     const rebuilt = await getPubRecord('t');
     expect(rebuilt).toMatchObject({ snapshotId: 'b', boundaries: [new Date('2026-12-24T00:00:00Z').getTime()] });
+    expect(await getPubRecord('t')).toMatchObject({ snapshotId: 'b' });
+  });
+
+  it('rollback steps back through history and consumes it; pruned entries are skipped', async () => {
+    snapshots.a = snapA;
+    snapshots.b = snapB;
+    const rc: PubRecord = { ...rb, snapshotId: 'c', publishedAt: '2026-12-03T00:00:00.000Z' };
+    await setPubRecord('t', ra);
+    await setPubRecord('t', rb);
+    await setPubRecord('t', rc); // c was pruned from Neon later; it is the pointer now
+    expect((await getPubHistory('t')).map((r) => r.snapshotId)).toEqual(['b', 'a']);
+    expect((await rollbackPub('t'))?.snapshotId).toBe('b');
+    expect((await getPubRecord('t'))?.snapshotId).toBe('b');
+    expect((await getPubHistory('t')).map((r) => r.snapshotId)).toEqual(['a']);
+    delete snapshots.a; // pruned
+    expect(await rollbackPub('t')).toBeNull();
+    expect(await getPubHistory('t')).toEqual([]);
+    expect((await getPubRecord('t'))?.snapshotId).toBe('b');
+  });
+
+  it('a never-published tenant is answered from a ten-minute negative cache, not Neon on every call', async () => {
+    expect(await getPubRecord('t')).toBeNull();
+    expect(await getPubRecord('t')).toBeNull();
+    expect(neonCalls.filter((c) => c === 'snapshots')).toHaveLength(1);
+    // The first publish overwrites the sentinel without pushing it to history.
+    await setPubRecord('t', ra);
+    expect((await getPubRecord('t'))?.snapshotId).toBe('a');
+    expect(await getPubHistory('t')).toEqual([]);
+    expect(await touchPubSettings('t', new Date())).toBeUndefined();
+  });
+
+  it('repair leaves a deliberate rollback alone, rebuilds from a pruned snapshot, and catches up a lost settings touch', async () => {
+    snapshots.a = snapA;
+    snapshots.b = snapB;
+    await setPubRecord('t', ra);
+    await setPubRecord('t', rb);
+    await rollbackPub('t');
+    expect(await repairPubRecord('t')).toBe('ok');
+    expect((await getPubRecord('t'))?.snapshotId).toBe('a');
+
+    settingsRow.updatedAt = new Date('2026-12-05T00:00:00Z');
+    expect(await repairPubRecord('t')).toBe('settings');
+    expect((await getPubRecord('t'))?.settingsUpdatedAt).toBe('2026-12-05T00:00:00.000Z');
+    expect(await repairPubRecord('t')).toBe('ok');
+
+    delete snapshots.a;
+    expect(await repairPubRecord('t')).toBe('rebuilt');
+    expect((await getPubRecord('t'))?.snapshotId).toBe('b');
+
+    // Another tenant's snapshot under our pointer is wrong too.
+    await live().set('t:t:pub', JSON.stringify({ ...rb, snapshotId: 'z' }));
+    snapshots.z = { ...snapB, id: 'z', tenantId: 'other' };
+    expect(await repairPubRecord('t')).toBe('rebuilt');
+    expect((await getPubRecord('t'))?.snapshotId).toBe('b');
+    expect(await repairPubRecord('nobody')).toBe('ok');
+  });
+
+  it('boundary edges: a slide ending exactly at a boundary is excluded there; one that started before publish is in from the start', () => {
+    const b = boundariesOf([
+      { active: true, scheduleType: 'dated', startAt: '2026-11-20T00:00:00Z', endAt: '2026-12-05T00:00:00Z' },
+    ]);
+    const pub: PubRecord = { snapshotId: 's', publishedAt: '2026-12-01T00:00:00Z', publishedBy: null, reason: 'manual', settingsUpdatedAt: 'x', boundaries: b };
+    expect(b).toEqual([new Date('2026-11-20T00:00:00Z').getTime(), dec('05')]);
+    expect(boundaryAt(pub, new Date(dec('02')))).toBe(new Date('2026-11-20T00:00:00Z').getTime());
+    expect(boundaryAt(pub, new Date(dec('05')))).toBe(dec('05'));
+    expect(versionOf(versionDocFor(display, pub, new Date(dec('02'))))).not.toBe(versionOf(versionDocFor(display, pub, new Date(dec('05')))));
   });
 });

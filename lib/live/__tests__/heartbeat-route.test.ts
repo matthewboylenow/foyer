@@ -123,10 +123,13 @@ describe('heartbeat route on the live store', () => {
     expect(resolveOutage).toHaveBeenCalledTimes(1);
   });
 
-  it('answers version null before the first publish without touching Neon more than once', async () => {
+  it('answers version null before the first publish and asks Neon once, not once per beat', async () => {
     setLiveStore(new MemoryStore());
     const res = await post({ slideId: 's1' });
     expect((await res.json()).version).toBeNull();
+    vi.setSystemTime(Date.now() + 60_000);
+    const again = await post({ slideId: 's1' });
+    expect((await again.json()).version).toBeNull();
     expect(neonCalls.filter((c) => c === 'snapshots.findFirst')).toHaveLength(1);
   });
 

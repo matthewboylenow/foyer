@@ -161,8 +161,9 @@ Keys (all prefixed by tenant):
 | `dev:<deviceId>:hourly` | list (24 entries) | 25 h | hourly summary of vitals and beat counts |
 | `dev:<deviceId>:cmd` | list | items carry `expiresAt` | command ids in order |
 | `cmd:<cmdId>` | hash | 24 h after terminal state | type, args, by, issuedAt, expiresAt, state, deliveredAt, receivedAt, finishedAt, result, attempt |
-| `t:<tenantId>:pointer` | string | none | `{version, publishedAt, by}` |
-| `t:<tenantId>:pointer:history` | list (10) | none | previous pointers for rollback |
+| `t:<tenantId>:pub` | string | none (10 min sentinel before first publish) | `{snapshotId, publishedAt, publishedBy, reason, settingsUpdatedAt, boundaries[]}` |
+| `t:<tenantId>:pub:history` | list (10) | 1 year | previous pointers for rollback (consumed by rollback) |
+| `manifest:<version>`, `vdoc:<version>` | string | 30 d | built manifest and its version document; global keys, the version hashes tenant-owned ids and the builder checks snapshot.tenantId = display.tenantId |
 | `t:<tenantId>:boundaries` | zset | none | schedule boundary timestamps from the latest publish |
 | `manifest:<version>` | string (JSON) | 30 d | the built manifest |
 | `enroll:<code>` | hash | 15 min | one-time enrollment: displayId, deviceName, createdBy |
@@ -514,6 +515,15 @@ Status (2026-12-03): PR 1 and PR 2 merged and in production; PR 3 open.
   improvements.
 
 ## 7. Remaining architectural concerns (for your decision)
+
+0. **Pointer writes are not atomic.** `setPubRecord` is read-then-push-
+   then-set; two publishes in the same instant (a manual Publish and a
+   takeover save) can duplicate a history entry and the later SET wins.
+   Publishes are human-paced and the hourly repair fixes a pointer at a
+   pruned or foreign snapshot, so this is accepted for now. If it ever
+   matters, the fix is a Lua script on Upstash (one round trip) and a
+   best-effort note for the Neon fallback.
+
 
 1. **Player key in the kiosk URL.** It is the only place OptiSigns and
    Fire TV can hold anything. It is low privilege and per device, but a

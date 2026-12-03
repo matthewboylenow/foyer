@@ -49,8 +49,10 @@ type ApiResponse = {
   theme?: Theme | null;
 };
 
-// v2: the manifest shape ({ orientation, slides, version, theme, quietHours }).
-const CACHE_KEY_PREFIX = 'lastFetch.v2';
+// The manifest shape ({ orientation, slides, version, theme?, quietHours? })
+// is a superset of the v1 cache entry, so old entries still load (theme
+// falls back to the defaults until the next fetch).
+const CACHE_KEY_PREFIX = 'lastFetch.v1';
 // The heartbeat (every HEARTBEAT_MS) carries the server's playlist version,
 // so we only fetch the playlist when it changes. The poll below is a
 // safety net for the case where heartbeats fail but GETs succeed; it asks

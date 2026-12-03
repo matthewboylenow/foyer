@@ -87,7 +87,9 @@ move). Do not add billing, registration or plan logic.
   ten minutes per display (the cached display row). Publish must write the
   pointer last (`setPubRecord`); anything that changes a manifest's
   content must be an input to the version hash (`VersionDoc`), or the CDN
-  will keep serving the old bytes forever.
+  will keep serving the old bytes forever. If you change what
+  `buildManifestFromNeon` emits (a field, a shape, a resolution rule),
+  bump `MANIFEST_SCHEMA` in `lib/manifest/pointer.ts` in the same commit.
 - The display page renders without a database: theme and quiet hours
   arrive in the manifest. Do not add a server query to
   `app/display/**`.

@@ -15,7 +15,8 @@ vi.mock('@/lib/db/client', () => ({
     },
   },
 }));
-vi.mock('@/lib/fleet', async (orig) => ({ ...(await orig<typeof import('@/lib/fleet')>()), getDisplayCached: async () => { neonCalls.push('displays.findFirst'); return displayRow; } }));
+const fail = { store: false };
+vi.mock('@/lib/fleet', async (orig) => ({ ...(await orig<typeof import('@/lib/fleet')>()), getDisplayCached: async () => { if (fail.store) throw new Error('store down'); neonCalls.push('displays.findFirst'); return displayRow; } }));
 
 const { GET } = await import('@/app/api/display/[displayId]/route');
 const pub = { snapshotId: 'snap-1', publishedAt: '2026-12-01T00:00:00.000Z', publishedBy: 'matt', reason: 'manual', settingsUpdatedAt: 'x', boundaries: [] };
@@ -25,6 +26,14 @@ describe('GET /api/display/<id>', () => {
   beforeEach(async () => {
     setLiveStore(new MemoryStore());
     neonCalls.length = 0;
+    fail.store = false;
+  });
+
+  it('a failure is a 503, never an empty playlist the player would adopt', async () => {
+    fail.store = true;
+    const res = await call();
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
   });
 
   it('redirects to the immutable manifest for the pointer version and remembers the version document', async () => {

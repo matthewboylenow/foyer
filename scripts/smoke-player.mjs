@@ -108,6 +108,17 @@ await page.route('**/api/errors', async (route) => {
   route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
 });
 
+// The real server, no session: the player's routes must not be behind the
+// login gate. An unknown manifest version is a 404 (JSON-less, no-store),
+// never a redirect to /login or an HTML page.
+{
+  const m = await fetch(`${BASE_URL}/api/manifest/${DISPLAY_ID}/0123456789abcdef.json`, { redirect: 'manual' });
+  if (m.status !== 404) problems.push(`manifest route without a session answered ${m.status} (expected 404; 307/302 means the middleware is gating it)`);
+  if ((m.headers.get('content-type') ?? '').includes('text/html')) problems.push('manifest route answered HTML');
+  const r = await fetch(`${BASE_URL}/api/display/${DISPLAY_ID}?resolve=1`, { redirect: 'manual' });
+  if (r.status >= 300 && r.status < 400) problems.push(`display route without a session redirected (${r.status})`);
+}
+
 const res = await page.goto(`${BASE_URL}/display/${DISPLAY_ID}`, { waitUntil: 'load', timeout: 60_000 });
 if (!res || res.status() !== 200) problems.push(`page status ${res?.status()}`);
 

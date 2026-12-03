@@ -6,8 +6,8 @@
 //   node scripts/render-check.mjs --playlist playlist.json [--out dir]
 //        [--viewports 1080x1920@1,540x960@2,720x1280@1.5] [--only slideId]
 //
-// The playlist is the JSON that GET /api/display/<id> returns (save it with
-// curl), or any file in that shape. The app must be running at BASE_URL
+// The playlist is the JSON that GET /api/display/<id> returns (it redirects
+// to the manifest, so save it with `curl -L`), or any file in that shape. The app must be running at BASE_URL
 // (default http://localhost:3999, e.g. `pnpm build && scripts/smoke.sh`'s
 // server, or `pnpm dev`). CHROME_PATH as in smoke-player.mjs.
 
@@ -66,7 +66,7 @@ for (const vp of viewports) {
 
   for (const s of slides) {
     const one = { ...playlist, version: 'rc', slides: [{ ...s, pin: null, durationOverrideSec: 600 }] };
-    await page.route(`**/api/display/${DISPLAY_ID}`, (route) =>
+    await page.route((u) => u.pathname === `/api/display/${DISPLAY_ID}`, (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', headers: { ETag: '"rc"' }, body: JSON.stringify(one) }),
     );
     pageErrors.length = 0;

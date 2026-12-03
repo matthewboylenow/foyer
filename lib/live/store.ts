@@ -137,6 +137,7 @@ export class MemoryStore implements LiveStore {
   async del(key: string) {
     this.strings.delete(key);
     this.hashes.delete(key);
+    this.lists.delete(key);
   }
   async getdel(key: string) {
     const v = await this.get(key);

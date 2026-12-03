@@ -36,6 +36,19 @@ export interface PubRecord {
   boundaries: number[];
 }
 
+/**
+ * Bump when the builder's output shape changes (a new field, a renamed
+ * one, a fix in how slides are resolved). The manifest URL is immutable
+ * and cached for a year, so the bytes may only change when the URL does.
+ */
+export const MANIFEST_SCHEMA = 1;
+
+/** The quiet-hours policy ships inside the manifest, so its spec is an
+ *  input to the version. Read from the environment until it moves to settings. */
+export function quietSpec(): string {
+  return `${process.env.QUIET_HOURS ?? '23-6'}`;
+}
+
 export interface VersionDoc {
   snapshotId: string;
   displayId: string;
@@ -44,6 +57,10 @@ export interface VersionDoc {
   settingsUpdatedAt: string;
   /** The most recent boundary at or before "now" (0 = none yet). */
   boundary: number;
+  /** MANIFEST_SCHEMA at the time of hashing. */
+  schema: number;
+  /** quietSpec() at the time of hashing. */
+  quiet: string;
 }
 
 const HISTORY_MAX = 10;
@@ -92,24 +109,33 @@ export function versionDocFor(
     active: display.active,
     settingsUpdatedAt: pub.settingsUpdatedAt,
     boundary: boundaryAt(pub, now),
+    schema: MANIFEST_SCHEMA,
+    quiet: quietSpec(),
   };
 }
 
 /** Canonical JSON (fixed key order) so the hash is stable everywhere. */
 export function canonicalDoc(doc: VersionDoc): string {
   return JSON.stringify({
+    schema: doc.schema,
     snapshotId: doc.snapshotId,
     displayId: doc.displayId,
     orientation: doc.orientation,
     active: doc.active,
     settingsUpdatedAt: doc.settingsUpdatedAt,
     boundary: doc.boundary,
+    quiet: doc.quiet,
   });
 }
 
 export function versionOf(doc: VersionDoc): string {
   return sha256Hex(canonicalDoc(doc)).slice(0, 16);
 }
+
+/** Negative cache for a tenant that has never published: stops every beat
+ *  from asking Neon "is there a snapshot yet?". Publishing overwrites it. */
+const NONE_SENTINEL = '{"none":true}';
+const NONE_TTL_SEC = 600;
 
 export function parsePubRecord(raw: string | null): PubRecord | null {
   if (!raw) return null;
@@ -147,22 +173,57 @@ export async function buildPubRecord(tenantId: string, snapshotId?: string): Pro
 /** Write the pointer (last step of a publish). Pushes the previous record
  *  onto the history for rollback. */
 export async function setPubRecord(tenantId: string, record: PubRecord): Promise<void> {
-  const prev = await live().get(pubKey(tenantId));
-  if (prev && parsePubRecord(prev)?.snapshotId !== record.snapshotId) {
-    await live().listAppend(historyKey(tenantId), prev, HISTORY_MAX, 365 * 24 * 3600);
+  const prevRaw = await live().get(pubKey(tenantId));
+  const prev = parsePubRecord(prevRaw);
+  if (prevRaw && prev && prev.snapshotId !== record.snapshotId) {
+    await live().listAppend(historyKey(tenantId), prevRaw, HISTORY_MAX, 365 * 24 * 3600);
   }
+  // Not atomic with the read above: two publishes in the same instant can
+  // both push the same previous record (a duplicate history entry) and the
+  // later SET wins. Publishes are human-paced; the hourly check and the
+  // next publish put things right. Noted in docs/PLATFORM-PLAN.md §7.
   await live().set(pubKey(tenantId), JSON.stringify(record));
 }
 
 /** Current pointer; rebuilt from Neon (and written) if the store lost it.
- *  Null only before the tenant's first publish. */
+ *  Null only before the tenant's first publish, and that answer is cached
+ *  for ten minutes so a never-published tenant does not keep Neon awake. */
 export async function getPubRecord(tenantId: string, preRead?: string | null): Promise<PubRecord | null> {
   const raw = preRead === undefined ? await live().get(pubKey(tenantId)) : preRead;
+  if (raw === NONE_SENTINEL) return null;
   const parsed = parsePubRecord(raw);
   if (parsed) return parsed;
   const rebuilt = await buildPubRecord(tenantId);
   if (rebuilt) await live().set(pubKey(tenantId), JSON.stringify(rebuilt));
+  else await live().set(pubKey(tenantId), NONE_SENTINEL, NONE_TTL_SEC);
   return rebuilt;
+}
+
+/**
+ * Hourly repair, from the cron. Fixes only what is provably wrong, never a
+ * deliberate choice: a missing pointer, a pointer at a snapshot that no
+ * longer exists (pruned) or is not this tenant's, or a settings version
+ * behind Neon's (a lost touch). A pointer at an older snapshot is left
+ * alone: that is what a rollback looks like. Returns what it did.
+ */
+export async function repairPubRecord(tenantId: string): Promise<'ok' | 'rebuilt' | 'settings'> {
+  const cur = await getPubRecord(tenantId);
+  if (!cur) return 'ok';
+  const [snap, s] = await Promise.all([
+    db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.id, cur.snapshotId), columns: { id: true, tenantId: true } }),
+    db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { updatedAt: true } }),
+  ]);
+  if (!snap || snap.tenantId !== tenantId) {
+    const latest = await buildPubRecord(tenantId);
+    if (latest) await setPubRecord(tenantId, latest);
+    return 'rebuilt';
+  }
+  const neonSettings = s?.updatedAt ? new Date(s.updatedAt).toISOString() : '';
+  if (neonSettings && neonSettings > cur.settingsUpdatedAt) {
+    await live().set(pubKey(tenantId), JSON.stringify({ ...cur, settingsUpdatedAt: neonSettings }));
+    return 'settings';
+  }
+  return 'ok';
 }
 
 /** The tenant's settings row changed (theme): bump the pointer's settings version. */
@@ -177,16 +238,29 @@ export async function getPubHistory(tenantId: string): Promise<PubRecord[]> {
   return rows.map(parsePubRecord).filter((p): p is PubRecord => p !== null).reverse();
 }
 
-/** Roll the pointer back to the previous publish (the snapshot still
- *  exists in Neon; players switch within a heartbeat). Returns the record
- *  now live, or null when there is nothing to roll back to. */
+async function replaceHistory(tenantId: string, newestFirst: PubRecord[]): Promise<void> {
+  await live().del(historyKey(tenantId));
+  for (const r of [...newestFirst].reverse()) {
+    await live().listAppend(historyKey(tenantId), JSON.stringify(r), HISTORY_MAX, 365 * 24 * 3600);
+  }
+}
+
+/**
+ * Step the pointer back to the previous publish: the newest history entry
+ * is taken off the history and becomes the pointer (the publish being
+ * left is not kept; publish again to go forward). Entries whose snapshot
+ * has since been pruned are skipped and dropped. Players switch within a
+ * heartbeat. Returns the record now live, or null when there is nothing
+ * left to roll back to.
+ */
 export async function rollbackPub(tenantId: string): Promise<PubRecord | null> {
   const history = await getPubHistory(tenantId);
-  const target = history[0];
-  if (!target) return null;
-  // Verify the snapshot still exists before pointing at it.
-  const fresh = await buildPubRecord(tenantId, target.snapshotId);
+  let i = 0;
+  let fresh: PubRecord | null = null;
+  for (; i < history.length && !fresh; i++) fresh = await buildPubRecord(tenantId, history[i].snapshotId);
+  const remaining = history.slice(i);
+  if (remaining.length !== history.length) await replaceHistory(tenantId, remaining);
   if (!fresh) return null;
-  await setPubRecord(tenantId, fresh);
+  await live().set(pubKey(tenantId), JSON.stringify(fresh));
   return fresh;
 }

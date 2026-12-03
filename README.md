@@ -125,9 +125,10 @@ differs between the admin and the screens. Takeover slides publish
 automatically when saved or toggled; the email import has a "publish right
 away" switch. Snapshot history is kept to the last 20.
 
-**Roll back.** The bar's "Roll back" button points the screens at the
-previous publish (the last ten are remembered); staged edits are untouched,
-so publishing again moves forward. The bar also says how many online
+**Roll back.** The bar's "Roll back" button steps the screens back to the
+previous publish (the last ten are remembered, and each press consumes one);
+staged edits are untouched, so publishing again moves forward. A publish
+whose snapshot has since been pruned is skipped. The bar also says how many online
 screens are on the current publish, so you can see a publish land.
 
 **How a publish reaches a screen.** Publishing writes the snapshot, then

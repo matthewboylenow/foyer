@@ -46,7 +46,8 @@ export async function GET(
     }
     return new Response(null, { status: 302, headers: { Location: url.pathname, ...NO_STORE } });
   } catch (err) {
+    // Not an empty playlist: a 503 makes the player keep what it has.
     console.error('Display API error:', err);
-    return Response.json({ orientation: 'portrait', slides: [], version: null }, { status: 200, headers: NO_STORE });
+    return Response.json({ error: 'Temporarily unavailable' }, { status: 503, headers: NO_STORE });
   }
 }

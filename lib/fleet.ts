@@ -22,7 +22,7 @@ import {
   uncache,
 } from '@/lib/live/state';
 import { WRITE_BUDGET_MS } from '@/lib/live/neon-kv';
-import { buildPubRecord, getPubRecord, setPubRecord } from '@/lib/manifest/pointer';
+import { repairPubRecord } from '@/lib/manifest/pointer';
 
 /**
  * Server-side fleet helpers: playlist versioning, outage bookkeeping,
@@ -496,10 +496,10 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
  * do nothing.
  */
 /**
- * Once an hour: make sure every tenant's publication pointer names its
- * latest snapshot (a publish that crashed between the snapshot and the
- * pointer, or a lost store, is repaired here). One small Neon read per
- * tenant per hour.
+ * Once an hour: repair each tenant's publication pointer where it is
+ * provably wrong (missing, at a pruned snapshot, settings version behind
+ * Neon). Never moves a pointer an admin rolled back on purpose. Two small
+ * Neon reads per tenant per hour.
  */
 export async function hourlyPointerCheck(now = new Date()): Promise<number> {
   const hour = now.toISOString().slice(0, 13);
@@ -508,11 +508,7 @@ export async function hourlyPointerCheck(now = new Date()): Promise<number> {
   let repaired = 0;
   const tenantRows = await db.query.tenants.findMany({ columns: { id: true } });
   for (const t of tenantRows) {
-    const [current, latest] = await Promise.all([getPubRecord(t.id), buildPubRecord(t.id)]);
-    if (latest && (!current || current.snapshotId !== latest.snapshotId) && (!current || new Date(latest.publishedAt) > new Date(current.publishedAt))) {
-      await setPubRecord(t.id, latest);
-      repaired++;
-    }
+    if ((await repairPubRecord(t.id)) !== 'ok') repaired++;
   }
   return repaired;
 }

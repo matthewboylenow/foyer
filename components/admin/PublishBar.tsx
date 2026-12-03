@@ -20,7 +20,7 @@ interface Status {
   changes: Change[];
   canRollBack?: boolean;
   rollbackTo?: { publishedAt: string; publishedBy: string | null } | null;
-  screens?: { id: string; name: string; expected: string | null; playing: string | null; current: boolean; online: boolean }[];
+  screens?: { id: string; name: string; expected: string | null; playing: string | null; current: boolean; unknown: boolean; online: boolean }[];
 }
 
 /** Fired by SlideGrid / SlideEditor after any mutation so the bar refreshes. */
@@ -121,8 +121,8 @@ export function PublishBar() {
           <>
             <span className="font-medium text-navy">Never published.</span>{' '}
             <span className="text-navy/70">
-              The screens are showing every change the moment it is saved. Publish once to
-              switch to staged mode: edits wait until you press Publish.
+              The screens show the fallback slide until the first publish. Press Publish to
+              put the active slides on the screens; after that, edits wait until you publish again.
             </span>
           </>
         ) : dirty ? (
@@ -167,11 +167,14 @@ export function PublishBar() {
         <div className="basis-full text-xs text-navy/60" data-testid="activation">
           {(() => {
             const online = status.screens.filter((s) => s.online);
-            const current = online.filter((s) => s.current);
+            const known = online.filter((s) => !s.unknown);
+            const current = known.filter((s) => s.current);
             if (online.length === 0) return 'No screens are online right now.';
-            if (current.length === online.length) return `All ${online.length} online screen${online.length === 1 ? '' : 's'} are on this publish.`;
-            const waiting = online.filter((s) => !s.current).map((s) => s.name);
-            return `${current.length} of ${online.length} online screens are on this publish; waiting for ${waiting.join(', ')}.`;
+            if (known.length === 0) return `${online.length} online; none has reported which publish it is on yet.`;
+            const unknownNote = online.length > known.length ? ` ${online.length - known.length} not reporting a version yet.` : '';
+            if (current.length === known.length) return `All ${known.length} reporting screen${known.length === 1 ? '' : 's'} are on this publish.${unknownNote}`;
+            const waiting = known.filter((s) => !s.current).map((s) => s.name);
+            return `${current.length} of ${known.length} reporting screens are on this publish; waiting for ${waiting.join(', ')}.${unknownNote}`;
           })()}
         </div>
       ) : null}
