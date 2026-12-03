@@ -186,13 +186,14 @@ describe('live state helpers', () => {
   });
 
   it('legacy enrollment hand-over is bound to the device and needs agent v2', async () => {
-    await setLegacyEnrollCode(scope, { code: 'ABCD-EFGH', hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5' });
+    await setLegacyEnrollCode(scope, { code: 'ABCD-EFGH', hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', remoteIp: '203.0.113.9' });
     expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '1.0.0' })).toBeNull();
-    expect(await takeLegacyEnrollCode(scope, { hostname: 'other', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0' })).toBeNull();
-    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0' })).toBe('ABCD-EFGH');
-    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0' })).toBeNull();
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'other', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '203.0.113.9' })).toBeNull();
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '198.51.100.1' })).toBeNull();
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '203.0.113.9' })).toBe('ABCD-EFGH');
+    expect(await takeLegacyEnrollCode(scope, { hostname: 'foyer-meaney', model: 'Raspberry Pi 4 Model B Rev 1.5', agentVersion: '2.0.0', remoteIp: '203.0.113.9' })).toBeNull();
     t += 3 * 60_000 + 1;
-    await setLegacyEnrollCode(scope, { code: 'ZZZZ-ZZZZ', hostname: null, model: null });
+    await setLegacyEnrollCode(scope, { code: 'ZZZZ-ZZZZ', hostname: null, model: null, remoteIp: null });
     t += 3 * 60_000 + 1;
     expect(await takeLegacyEnrollCode(scope, { agentVersion: '2.0.0' })).toBeNull();
   });

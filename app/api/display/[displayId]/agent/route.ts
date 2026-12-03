@@ -45,6 +45,10 @@ export async function POST(
     // Empty or malformed body — still counts as a check-in.
   }
 
+  // Recorded server-side; the legacy enrollment hand-over is bound to it.
+  const remoteIp = (req.headers.get('x-forwarded-for') ?? '').split(',')[0].trim();
+  if (remoteIp) info.remoteIp = remoteIp.slice(0, 64);
+
   const existing = await getDisplayCached(displayId);
   if (!existing) return Response.json({ error: 'Unknown display' }, { status: 404, headers: NO_STORE });
 
@@ -79,7 +83,7 @@ export async function POST(
   // agent redeems it at /api/enroll and moves to the token routes. (A v1
   // agent logs "unknown command" and carries on; "update" it first.)
   if (!command) {
-    const code = await takeLegacyEnrollCode(scope, { hostname: info.hostname, model: info.model, agentVersion: info.agentVersion });
+    const code = await takeLegacyEnrollCode(scope, { hostname: info.hostname, model: info.model, agentVersion: info.agentVersion, remoteIp: info.remoteIp });
     if (code) return Response.json({ ok: true, command: 'enroll', code }, { headers: NO_STORE });
   }
   return Response.json({ ok: true, command }, { headers: NO_STORE });

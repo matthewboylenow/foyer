@@ -106,7 +106,10 @@ export async function redeemEnrollCode(
       })
       .where(and(eq(devices.id, ticket.deviceId), eq(devices.tenantId, ticket.tenantId)))
       .returning();
-    if (device) await invalidateDeviceCache(device.id);
+    // A rotation code for a device that no longer exists (revoked in the
+    // meantime) must not resurrect it.
+    if (!device) return null;
+    await invalidateDeviceCache(device.id);
   }
   if (!device) {
     [device] = await db

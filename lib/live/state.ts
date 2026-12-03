@@ -340,14 +340,17 @@ export async function forgetDevice(scope: DeviceScope): Promise<void> {
  * An enrollment code handed to a Pi still on the legacy (display-id)
  * route, so an existing screen enrols itself. The slot lives three
  * minutes (the next check-in is within one) and is bound to the hostname
- * and model the device last reported, so a stranger who knows the
- * display id and races the real agent gets nothing unless they also know
- * those; a v1 agent (which would discard the code) is never handed it.
+ * and model the device last reported and to the public address its last
+ * check-in came from, so a stranger who knows the display id and races
+ * the real agent gets nothing unless they also share its network and
+ * know those; a v1 agent (which would discard the code) is never handed it.
  */
 export interface LegacyEnrollSlot {
   code: string;
   hostname: string | null;
   model: string | null;
+  /** Public address of the last legacy check-in, as the server saw it. */
+  remoteIp: string | null;
 }
 
 export const LEGACY_ENROLL_TTL_SEC = 3 * 60;
@@ -367,13 +370,17 @@ export async function peekLegacyEnrollSlot(scope: Scope): Promise<LegacyEnrollSl
 }
 
 /** Hand the code over if the check-in matches the binding; burns the slot. */
-export async function takeLegacyEnrollCode(scope: Scope, checkin: { hostname?: string; model?: string; agentVersion?: string }): Promise<string | null> {
+export async function takeLegacyEnrollCode(
+  scope: Scope,
+  checkin: { hostname?: string; model?: string; agentVersion?: string; remoteIp?: string },
+): Promise<string | null> {
   const slot = await peekLegacyEnrollSlot(scope);
   if (!slot) return null;
   const major = Number((checkin.agentVersion ?? '0').split('.')[0]);
   if (!(major >= 2)) return null;
   if (slot.hostname && checkin.hostname !== slot.hostname) return null;
   if (slot.model && checkin.model !== slot.model) return null;
+  if (slot.remoteIp && checkin.remoteIp !== slot.remoteIp) return null;
   const raw = await live().getdel(k.legacyEnroll(scope));
   if (!raw) return null;
   return slot.code;

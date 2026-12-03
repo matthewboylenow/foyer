@@ -40,6 +40,7 @@ export function sanitizeAgentInfo(body: Record<string, unknown>): AgentInfo {
     gatewayMs: num('gatewayMs'),
     foyerMs: num('foyerMs'),
     lossPct: num('lossPct'),
+    // remoteIp is set by the server, never taken from the body.
   };
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as AgentInfo;
 }

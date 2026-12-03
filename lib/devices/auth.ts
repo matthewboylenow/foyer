@@ -9,22 +9,36 @@ import { bearerToken, keyVersionAccepted, verifyCredential, type CredentialKind 
 export type DeviceCore = Pick<Device, 'id' | 'tenantId' | 'displayId' | 'name' | 'kind' | 'keyVersion' | 'keyRotatedAt' | 'config'>;
 
 const DEVICE_CACHE_SEC = 10 * 60;
+/** The per-instance copy is short so a rotation or revocation made on
+ *  another instance is honoured within a minute; the shared store copy
+ *  carries the ten minutes. */
+const MEMORY_CACHE_SEC = 60;
 const memory = new Map<string, { at: number; d: DeviceCore | null }>();
 
-/** Device row cached ten minutes in memory and in the live store (same
- *  pattern as the display row in lib/fleet.ts). */
+async function readDevice(deviceId: string): Promise<DeviceCore | null> {
+  const row = await db.query.devices.findFirst({
+    where: eq(devices.id, deviceId),
+    columns: { id: true, tenantId: true, displayId: true, name: true, kind: true, keyVersion: true, keyRotatedAt: true, config: true },
+  });
+  return row ?? null;
+}
+
+/** Device row cached in memory (one minute) and in the live store (ten
+ *  minutes), same pattern as the display row in lib/fleet.ts. */
 export async function getDeviceCached(deviceId: string): Promise<DeviceCore | null> {
   const mem = memory.get(deviceId);
-  if (mem && Date.now() - mem.at < DEVICE_CACHE_SEC * 1000) return mem.d;
-  const hit = await cached<{ d: DeviceCore | null }>('global', `device:${deviceId}`, DEVICE_CACHE_SEC, async () => {
-    const row = await db.query.devices.findFirst({
-      where: eq(devices.id, deviceId),
-      columns: { id: true, tenantId: true, displayId: true, name: true, kind: true, keyVersion: true, keyRotatedAt: true, config: true },
-    });
-    return { d: row ?? null };
-  });
+  if (mem && Date.now() - mem.at < MEMORY_CACHE_SEC * 1000) return mem.d;
+  const hit = await cached<{ d: DeviceCore | null }>('global', `device:${deviceId}`, DEVICE_CACHE_SEC, async () => ({ d: await readDevice(deviceId) }));
   memory.set(deviceId, { at: Date.now(), d: hit.d });
   return hit.d;
+}
+
+/** Bypass both caches (a credential newer than the cached row proves a
+ *  rotation this instance has not seen). Only reachable with a valid MAC. */
+async function refreshDevice(deviceId: string): Promise<DeviceCore | null> {
+  await uncache('global', `device:${deviceId}`);
+  memory.delete(deviceId);
+  return getDeviceCached(deviceId);
 }
 
 export async function invalidateDeviceCache(deviceId: string): Promise<void> {
@@ -45,7 +59,8 @@ export async function authenticateDevice(
   if (!token) return { error: 'missing' };
   const parsed = verifyCredential(kind, token);
   if (!parsed) return { error: 'invalid' };
-  const device = await getDeviceCached(parsed.deviceId);
+  let device = await getDeviceCached(parsed.deviceId);
+  if (device && parsed.keyVersion > device.keyVersion) device = await refreshDevice(parsed.deviceId);
   if (!device) return { error: 'unknown' };
   if (!keyVersionAccepted(parsed.keyVersion, device)) return { error: 'rotated' };
   return { device };

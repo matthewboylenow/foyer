@@ -49,7 +49,8 @@ export function PiSetupDialog({ open, onOpenChange, display, baseUrl, reportedRo
   // so opening the dialog to read the instructions costs nothing.
   useEffect(() => {
     if (!open) setCode(null);
-  }, [open]);
+    else if (reportedRotation !== undefined && reportedRotation !== null) setRotate(String(reportedRotation));
+  }, [open, reportedRotation]);
 
   const command = useMemo(() => {
     const parts = [

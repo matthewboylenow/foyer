@@ -274,10 +274,15 @@ do_update() {
   # Install atomically: stage on the destination filesystem so mv is a
   # rename (new inode, so the running copy of this script is unaffected,
   # and a power cut leaves either the old or the new file, never neither).
-  local stage; stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "cannot stage in /usr/local/bin"; rm -rf "$tmp"; return; }
-  cp "$tmp/foyer-agent.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-agent.sh
-  stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)"
-  cp "$tmp/install.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-install.sh
+  local stage
+  stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "cannot stage in /usr/local/bin"; rm -rf "$tmp"; return; }
+  if ! { cp "$tmp/foyer-agent.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-agent.sh; }; then
+    finish failed "installing the agent failed (disk full?)"; rm -rf "$tmp" "$stage"; return
+  fi
+  stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "agent installed, installer staging failed"; rm -rf "$tmp"; return; }
+  if ! { cp "$tmp/install.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-install.sh; }; then
+    finish failed "agent installed, installer copy failed"; rm -rf "$tmp" "$stage"; return
+  fi
   # Refresh the kiosk launcher and units from the new installer; it reads
   # foyer.env and never rewrites identity, tokens or local.env.
   bash /usr/local/bin/foyer-install.sh --agent-only >/tmp/foyer-update.log 2>&1 || log "installer refresh reported a problem (see /tmp/foyer-update.log)"

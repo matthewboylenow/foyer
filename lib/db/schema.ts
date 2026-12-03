@@ -584,6 +584,8 @@ export type AgentInfo = {
   lossPct?: number;
   /** Whether the device holds an agent token (v2) or still uses the display id (v1). */
   enrolled?: boolean;
+  /** Set by the server: the public address the check-in came from. */
+  remoteIp?: string;
 };
 
 /** Per-device settings that must survive software updates (kept in

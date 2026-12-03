@@ -47,7 +47,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     if (!agent || !(major >= 2)) {
       return Response.json({ error: 'Update the Pi agent to v2 first (Update Pi agent), then enrol.' }, { status: 409 });
     }
-    await setLegacyEnrollCode(scope, { code, hostname: agent.info.hostname ?? null, model: agent.info.model ?? null });
+    await setLegacyEnrollCode(scope, { code, hostname: agent.info.hostname ?? null, model: agent.info.model ?? null, remoteIp: agent.info.remoteIp ?? null });
   }
   await logAudit({
     tenantId: tenant.id,
