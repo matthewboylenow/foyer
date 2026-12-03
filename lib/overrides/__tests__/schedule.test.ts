@@ -50,6 +50,11 @@ describe('overrides scheduling', () => {
     expect(activeOverrideFor([a, b, e], 'd1', NY, new Date())?.id).toBe('b');
     expect(activeOverrideFor([a, b, e], 'd2', NY, new Date())?.id).toBe('e');
     expect(activeOverrideFor([mk({ active: false })], 'd1', NY, new Date())).toBeNull();
+    // Same priority and the same creation instant: the id decides, whatever the input order.
+    const x = mk({ id: 'x', createdAt: new Date('2026-01-01T00:00:00Z') });
+    const y = mk({ id: 'y', createdAt: new Date('2026-01-01T00:00:00Z') });
+    expect(activeOverrideFor([y, x], 'd1', NY, new Date())?.id).toBe('x');
+    expect(activeOverrideFor([x, y], 'd1', NY, new Date())?.id).toBe('x');
   });
 
   it('next change for a display: its own overrides only, nearest start or end', () => {

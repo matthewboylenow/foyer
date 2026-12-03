@@ -66,7 +66,7 @@ export interface DisplayStatusPayload {
   /** What the screen should be showing right now (from the version document). */
   content: {
     /** The override in effect, if any. */
-    override: { id: string; name: string; priority: number; endsAt: string | null } | null;
+    override: { id: string; name: string; priority: number; endsAt: string | null; empty?: boolean } | null;
     defaultKind: 'playlist' | 'url';
     /** The next instant the content changes on its own (a dated slide or an override starting or ending). */
     nextChangeAt: string | null;

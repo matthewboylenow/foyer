@@ -57,6 +57,9 @@ import { backfillMediaHashes } from '@/lib/media/hash';
 export type DisplayCore = Pick<Display, 'id' | 'tenantId' | 'name' | 'active' | 'orientation' | 'hardware' | 'offlineSince' | 'defaultContent'>;
 
 const DISPLAY_CACHE_SEC = 10 * 60;
+/** The per-instance memory copy is short: an admin change (orientation,
+ *  default content) must not leave two instances answering differently. */
+const DISPLAY_MEMORY_SEC = 60;
 
 /**
  * The display row, cached for ten minutes in this instance's memory and in
@@ -76,7 +79,7 @@ const memoryDisplays = new Map<string, { at: number; d: DisplayCore | null }>();
 export async function getDisplayCached(displayId: string): Promise<DisplayCore | null> {
   if (!/^[0-9a-f-]{36}$/i.test(displayId)) return null;
   const mem = memoryDisplays.get(displayId);
-  if (mem && Date.now() - mem.at < DISPLAY_CACHE_SEC * 1000) return mem.d;
+  if (mem && Date.now() - mem.at < DISPLAY_MEMORY_SEC * 1000) return mem.d;
   // The cache key must not depend on the tenant we do not know yet, so
   // display lookups live under a reserved "global" scope.
   const hit = await cached<{ d: DisplayCore | null }>('global', `display:${displayId}`, DISPLAY_CACHE_SEC, async () => {
@@ -562,9 +565,16 @@ export async function pruneLegacyLoadEvents(now = new Date()): Promise<number> {
  */
 export async function preEventAlerts(now = new Date()): Promise<number> {
   const windows: { label: string; ms: number }[] = [{ label: '24h', ms: 24 * 3600_000 }, { label: '2h', ms: 2 * 3600_000 }];
+  // Live-store hint first (set by touchPubOverrides): no override starting
+  // within 25 h means no Neon read, so quiet hours stay quiet.
+  const hint = await live().get('global:nextOverrideStart');
+  if (hint !== null && (hint === '' || Number(hint) > now.getTime() + 25 * 3600_000)) return 0;
   const soon = await db.query.overrides.findMany({
     where: and(eq(overrides.active, true), gte(overrides.startAt, now), lte(overrides.startAt, new Date(now.getTime() + 24 * 3600_000 + 10 * 60_000))),
   });
+  // Refresh the hint from what Neon just told us (next start after now, if any).
+  const nextStart = soon.map((o) => new Date(o.startAt as Date).getTime()).filter((t) => t > now.getTime()).sort((a, b) => a - b)[0];
+  await live().set('global:nextOverrideStart', nextStart ? String(nextStart) : '', 7 * 24 * 3600).catch(() => {});
   let sent = 0;
   for (const o of soon) {
     const startsIn = new Date(o.startAt as Date).getTime() - now.getTime();

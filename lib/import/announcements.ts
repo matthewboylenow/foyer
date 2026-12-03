@@ -1,5 +1,6 @@
 import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { afterSlideWrite } from '@/lib/overrides/store';
 import { slides } from '@/lib/db/schema';
 import type { Slide } from '@/lib/db/schema';
 import { logAudit } from '@/lib/auth/session';
@@ -148,5 +149,6 @@ export async function retirePastAnnouncements(
     await publishPlaylist(tenantId, actor, opts.reason ?? 'import');
     published = true;
   }
+  await afterSlideWrite(tenantId);
   return { retired, dryRun: false, published };
 }

@@ -90,7 +90,7 @@ function toDraft(o: OverrideRow): Draft {
     startAt: toLocalInput(o.startAt), endAt: toLocalInput(o.endAt),
     recurring: !!o.recurrence, days: o.recurrence?.days ?? [], start: o.recurrence?.start ?? '18:00', end: o.recurrence?.end ?? '20:00',
     active: o.active,
-    revive: !!o.endedAt,
+    revive: false,
   };
 }
 
@@ -137,7 +137,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
         toast.error(data.error ?? 'Could not save');
         return;
       }
-      toast.success(draft.id ? 'Override saved — screens update within a minute' : 'Override created — screens update within a minute');
+      toast.success(draft.id ? 'Override saved — screens update within a minute (ten overnight)' : 'Override created — screens update within a minute (ten overnight)');
       setDraft(null);
       await refresh();
     } finally {
@@ -302,7 +302,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
               <Input type="datetime-local" value={draft.startAt} onChange={(e) => setDraft({ ...draft, startAt: e.target.value })} />
             </div>
             <div className="space-y-1">
-              <Label>Until (leave empty for &ldquo;until I end it&rdquo;)</Label>
+              <Label>Until (leave empty for &ldquo;until I end it&rdquo;; your clock&rsquo;s time zone)</Label>
               <Input type="datetime-local" value={draft.endAt} onChange={(e) => setDraft({ ...draft, endAt: e.target.value })} />
             </div>
           </div>
@@ -323,6 +323,9 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
             )}
           </div>
           <label className="flex items-center gap-2 text-sm"><Switch checked={draft.active} onCheckedChange={(v) => setDraft({ ...draft, active: v })} /> Active</label>
+          {draft.id && rows.find((r) => r.id === draft.id)?.endedAt && (
+            <label className="flex items-center gap-2 text-sm"><Switch checked={!!draft.revive} onCheckedChange={(v) => setDraft({ ...draft, revive: v })} /> Put it back on (it was ended by hand)</label>
+          )}
           <div className="flex gap-2">
             <Button onClick={save} disabled={busy || !draft.name.trim()} className="bg-navy text-cream hover:bg-navy-700">{draft.id ? 'Save' : 'Create'}</Button>
             <Button variant="ghost" onClick={() => setDraft(null)}>Cancel</Button>

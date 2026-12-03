@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { and, desc, eq, inArray, like, or } from 'drizzle-orm';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { db } from '@/lib/db/client';
+import { afterSlideWrite } from '@/lib/overrides/store';
 import { auditLog, displays, slides } from '@/lib/db/schema';
 import type { Slide, SlideContent, Tenant } from '@/lib/db/schema';
 import { logAudit } from '@/lib/auth/session';
@@ -190,6 +191,7 @@ export function registerFoyerTools(server: McpServer, ctx: ToolContext): void {
           .set({ active, updatedAt: new Date(), updatedBy: ctx.actor })
           .where(eq(slides.id, id));
       }
+      await afterSlideWrite(tenantId);
       await logAudit({
         tenantId,
         userId: ctx.actor,

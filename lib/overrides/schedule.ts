@@ -27,7 +27,7 @@ export interface CompactOverride {
 export function compactOverride(o: OverrideLike): CompactOverride {
   const iso = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString() : null);
   return {
-    id: o.id, priority: o.priority, targetDisplays: (o.targetDisplays as string[] | null) ?? [],
+    id: o.id, priority: o.priority, targetDisplays: [...((o.targetDisplays as string[] | null) ?? [])].sort(),
     startAt: iso(o.startAt), endAt: iso(o.endAt), endedAt: iso(o.endedAt),
     recurrence: validRecurrence(o.recurrence) ? o.recurrence : null, createdAt: iso(o.createdAt) ?? new Date(0).toISOString(),
   };
@@ -38,7 +38,7 @@ export function expand(c: CompactOverride): OverrideLike {
   return { ...c, active: true, startAt: c.startAt ? new Date(c.startAt) : null, endAt: c.endAt ? new Date(c.endAt) : null, endedAt: c.endedAt ? new Date(c.endedAt) : null, createdAt: new Date(c.createdAt) };
 }
 
-/** How far ahead recurring rules are expanded into boundaries. */
+/** How far ahead recurring rules are expanded (next change, conflicts). */
 export const RECURRENCE_HORIZON_DAYS = 90;
 
 const DAY_MS = 86_400_000;
@@ -146,7 +146,7 @@ export function targetsDisplay(o: Pick<OverrideLike, 'targetDisplays'>, displayI
  *  most recently created. Null when none applies. */
 export function activeOverrideFor<T extends OverrideLike>(all: T[], displayId: string, zone: string, at: Date): T | null {
   const live = all.filter((o) => targetsDisplay(o, displayId) && overrideInEffect(o, zone, at));
-  live.sort((a, b) => b.priority - a.priority || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  live.sort((a, b) => b.priority - a.priority || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return live[0] ?? null;
 }
 

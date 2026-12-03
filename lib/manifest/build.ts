@@ -228,7 +228,7 @@ async function overrideSlides(o: Override, tenantId: string, orientation: SlideO
   if (c.kind === 'url') return [urlSlide(`override:${o.id}`, o.name, c.url, c.refreshMin, at)];
   const rows = c.kind === 'slides'
     ? (c.slideIds.length ? await db.query.slides.findMany({ where: and(eq(slidesTable.tenantId, tenantId), inArray(slidesTable.id, c.slideIds)) }) : [])
-    : await db.query.slides.findMany({ where: and(eq(slidesTable.tenantId, tenantId), eq(slidesTable.collectionId, c.collectionId)) });
+    : await db.query.slides.findMany({ where: and(eq(slidesTable.tenantId, tenantId), eq(slidesTable.collectionId, c.collectionId)), orderBy: (t, { asc }) => [asc(t.displayOrder), asc(t.createdAt), asc(t.id)] });
   const order = c.kind === 'slides' ? new Map(c.slideIds.map((id, i) => [id, i])) : null;
   const out: Picked[] = [];
   for (const s of rows) {

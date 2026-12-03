@@ -22,6 +22,10 @@ export interface OverrideInput {
   active: boolean;
 }
 
+/** `slides.sourceId` of a slide the emergency form created. Publishes skip
+ *  these; they live and die with their override. */
+export const EMERGENCY_SOURCE = 'emergency';
+
 export class OverrideConflict extends Error {
   constructor(public readonly names: string[]) {
     super(`Clashes with ${names.join(', ')}`);
@@ -95,6 +99,8 @@ export async function checkContentOwnership(tenantId: string, content: OverrideC
   if (content.kind === 'slides') {
     const rows = await db.query.slides.findMany({ where: and(eq(slides.tenantId, tenantId), inArray(slides.id, content.slideIds)), columns: { id: true } });
     if (rows.length === 0) return 'None of those slides belongs to this parish';
+    const owned = new Set(rows.map((r) => r.id));
+    content.slideIds = content.slideIds.filter((id) => owned.has(id));
     return null;
   }
   if (content.kind === 'collection') {
@@ -140,13 +146,25 @@ export async function saveOverride(tenantId: string, input: OverrideInput, by: s
 /** "End now": over from this instant, whatever the window said. */
 export async function endOverride(tenantId: string, id: string, now = new Date()): Promise<Override | null> {
   const [row] = await db.update(overrides).set({ endedAt: now, updatedAt: now }).where(and(eq(overrides.id, id), eq(overrides.tenantId, tenantId))).returning();
-  if (row) await touchPubOverrides(tenantId).catch(() => {});
+  if (row) {
+    await retireEmergencySlides(tenantId, row, now);
+    await touchPubOverrides(tenantId).catch(() => {});
+  }
   return row ?? null;
 }
 
+/** An emergency's slide goes with it: deactivated, so it never enters a publish or the grid as live content. */
+async function retireEmergencySlides(tenantId: string, o: Override, now: Date): Promise<void> {
+  if (o.content.kind !== 'slides' || !o.content.emergency || o.content.slideIds.length === 0) return;
+  await db.update(slides).set({ active: false, updatedAt: now }).where(and(eq(slides.tenantId, tenantId), inArray(slides.id, o.content.slideIds), eq(slides.sourceId, EMERGENCY_SOURCE)));
+}
+
 export async function deleteOverride(tenantId: string, id: string): Promise<boolean> {
-  const rows = await db.delete(overrides).where(and(eq(overrides.id, id), eq(overrides.tenantId, tenantId))).returning({ id: overrides.id });
-  if (rows.length) await touchPubOverrides(tenantId).catch(() => {});
+  const rows = await db.delete(overrides).where(and(eq(overrides.id, id), eq(overrides.tenantId, tenantId))).returning();
+  if (rows.length) {
+    await retireEmergencySlides(tenantId, rows[0], new Date());
+    await touchPubOverrides(tenantId).catch(() => {});
+  }
   return rows.length > 0;
 }
 

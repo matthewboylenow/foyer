@@ -1,4 +1,4 @@
-import { and, desc, eq, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { playlistSnapshots, slides } from '@/lib/db/schema';
 import type { PlaylistSnapshot, Slide, SnapshotSlide } from '@/lib/db/schema';
@@ -78,7 +78,8 @@ export async function publishPlaylist(
   reason: PublishReason = 'manual',
 ): Promise<PlaylistSnapshot> {
   const [rows, sourceHash] = await Promise.all([
-    db.query.slides.findMany({ where: and(eq(slides.tenantId, tenantId), eq(slides.active, true)) }),
+    // Emergency slides belong to their override, never to a publish.
+    db.query.slides.findMany({ where: and(eq(slides.tenantId, tenantId), eq(slides.active, true), or(isNull(slides.sourceId), ne(slides.sourceId, 'emergency'))) }),
     computeSourceHash(tenantId),
   ]);
   const snapshotSlides = rows.map(toSnapshotSlide);

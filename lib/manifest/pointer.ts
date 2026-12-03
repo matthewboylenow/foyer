@@ -1,4 +1,4 @@
-import { desc, eq, inArray, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, or } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { overrides, playlistSnapshots, settings, slides } from '@/lib/db/schema';
 import { activeOverrideFor, compactOverride, expand, overridesFingerprint, type CompactOverride } from '@/lib/overrides/schedule';
@@ -10,7 +10,8 @@ import { sha256Hex } from './sha256';
  *
  * Everything a player needs to know *which* playlist it should be on is
  * in one small record per tenant in the live store, written last by every
- * publish: the snapshot id, when it was published, the settings version
+ * publish: the snapshot id, when it was published, the settings version,
+ * the compact override schedules and their fingerprint, the tenant time zone
  * (theme), and every schedule boundary inside the snapshot (each dated
  * slide's start and end). From that record and the display's own row the
  * heartbeat computes the manifest version with no database involvement,
@@ -203,14 +204,14 @@ export async function buildPubRecord(tenantId: string, snapshotId?: string): Pro
 export async function overrideFields(tenantId: string): Promise<Pick<PubRecord, 'overridesVersion' | 'overrides' | 'timezone'>> {
   const [s, ov] = await Promise.all([
     db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { timezone: true } }),
-    db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId) }),
+    db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId), orderBy: (t, { asc }) => [asc(t.id)] }),
   ]);
   const live = ov.filter((o) => o.active);
   const slideIds = live.flatMap((o) => (o.content.kind === 'slides' ? o.content.slideIds : []));
   const collectionIds = live.flatMap((o) => (o.content.kind === 'collection' ? [o.content.collectionId] : []));
   const refs = slideIds.length || collectionIds.length
     ? await db.query.slides.findMany({
-        where: or(slideIds.length ? inArray(slides.id, slideIds) : undefined, collectionIds.length ? inArray(slides.collectionId, collectionIds) : undefined),
+        where: and(eq(slides.tenantId, tenantId), or(slideIds.length ? inArray(slides.id, slideIds) : undefined, collectionIds.length ? inArray(slides.collectionId, collectionIds) : undefined)),
         columns: { id: true, updatedAt: true, active: true },
       })
     : [];
@@ -227,11 +228,28 @@ export async function overrideFields(tenantId: string): Promise<Pick<PubRecord, 
  */
 export async function touchPubOverrides(tenantId: string): Promise<void> {
   const fields = await overrideFields(tenantId);
+  await updateNextStartHint(fields.overrides ?? []).catch(() => {});
   const cur = await getPubRecord(tenantId);
   if (!cur) return; // nothing published yet: nothing for an override to replace
   if ((cur.overridesVersion ?? '') === fields.overridesVersion && (cur.timezone ?? 'UTC') === fields.timezone && JSON.stringify(cur.overrides ?? []) === JSON.stringify(fields.overrides)) return;
   await live().set(pubKey(tenantId), JSON.stringify({ ...cur, ...fields }));
 }
+/**
+ * A global hint for the cron: the earliest future start among every
+ * tenant's active overrides ('' = none). Kept per tenant and folded, so
+ * the overnight cron can skip Neon when nothing is coming up.
+ */
+async function updateNextStartHint(mine: CompactOverride[]): Promise<void> {
+  const future = mine.map((o) => (o.startAt ? new Date(o.startAt).getTime() : 0)).filter((t) => t > Date.now());
+  const myNext = future.length ? Math.min(...future) : null;
+  const cur = await live().get('global:nextOverrideStart');
+  const curN = cur && cur !== '' ? Number(cur) : null;
+  // Conservative: only ever move the hint earlier, or set it when unset;
+  // a stale early hint just costs one Neon read per cron run until it passes.
+  const next = myNext === null ? (curN ?? null) : curN === null ? myNext : Math.min(curN, myNext);
+  await live().set('global:nextOverrideStart', next === null ? '' : String(next), 7 * 24 * 3600);
+}
+
 /** Write the pointer (last step of a publish). Pushes the previous record
  *  onto the history for rollback. */
 export async function setPubRecord(tenantId: string, record: PubRecord): Promise<void> {

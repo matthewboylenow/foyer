@@ -233,7 +233,7 @@ export const overrides = pgTable('overrides', {
 
 export type OverrideKind = 'slides' | 'collection' | 'url';
 export type OverrideContent =
-  | { kind: 'slides'; slideIds: string[] }
+  | { kind: 'slides'; slideIds: string[]; /** Created by the emergency form; its slides are retired with it. */ emergency?: boolean }
   | { kind: 'collection'; collectionId: string }
   | { kind: 'url'; url: string; refreshMin?: number };
 export type OverrideRecurrence = {

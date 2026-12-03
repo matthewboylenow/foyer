@@ -629,6 +629,7 @@ function DisplayCard({
                     <span className="text-amber-800">
                       <Zap size={11} className="inline -mt-0.5 mr-1" />
                       Override: <span className="font-medium">{status.content.override.name}</span>
+                      {status.content.override.empty ? ' (nothing to show, playing the usual content)' : ''}
                       {status.content.override.endsAt ? ` until ${new Date(status.content.override.endsAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ' until ended'}
                       {' · '}
                       <Link href={'/admin/overrides' as never} className="underline underline-offset-2">manage</Link>

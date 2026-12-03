@@ -5,7 +5,7 @@ import { logAudit } from '@/lib/auth/session';
 import { db } from '@/lib/db/client';
 import { displays, slides } from '@/lib/db/schema';
 import type { GeneralContent } from '@/lib/db/schema';
-import { saveOverride, findConflicts, endOverride, type OverrideInput } from '@/lib/overrides/store';
+import { saveOverride, findConflicts, endOverride, EMERGENCY_SOURCE, type OverrideInput } from '@/lib/overrides/store';
 
 /**
  * POST /api/overrides/emergency — one form, on every screen now.
@@ -33,17 +33,19 @@ export async function POST(req: Request) {
   // any other priority-100 clash is reported before anything is written.
   const probe: OverrideInput = { name: `Emergency: ${headline}`, kind: 'slides', content: { kind: 'slides', slideIds: [] }, targetDisplays: targets, priority: 100, startAt: now, endAt, recurrence: null, active: true };
   const clashes = await findConflicts(tenant.id, probe, undefined, now);
-  const keep = clashes.filter((c) => !c.name.startsWith('Emergency: '));
+  const keep = clashes.filter((c) => !(c.content.kind === 'slides' && c.content.emergency));
   if (keep.length) return Response.json({ error: `Clashes with ${keep.map((c) => c.name).join(', ')} (priority 100 on the same screens). End it first.`, conflicts: keep.map((c) => c.name) }, { status: 409 });
   for (const c of clashes) await endOverride(tenant.id, c.id, now);
 
   const content: GeneralContent = { templateType: 'general', headline, headlineSize: 'large', body: text ? `<p>${escapeHtml(text).replace(/\n+/g, '</p><p>')}</p>` : '', motionStyle: 'lineMask', textMode: 'light' };
+  // Tagged so publishes skip it and ending the override retires it.
   const [slide] = await db.insert(slides).values({
     tenantId: tenant.id, templateType: 'general', title: `Emergency: ${headline}`, content, contentLandscape: content,
-    scheduleType: 'evergreen', active: true, weight: 1, priority: false, targetDisplays: [], createdBy: session?.user?.email ?? null, updatedBy: session?.user?.email ?? null,
+    scheduleType: 'evergreen', active: true, weight: 1, priority: false, targetDisplays: [], sourceId: EMERGENCY_SOURCE,
+    createdBy: session?.user?.email ?? null, updatedBy: session?.user?.email ?? null,
   }).returning();
   const row = await saveOverride(tenant.id, {
-    name: `Emergency: ${headline}`, kind: 'slides', content: { kind: 'slides', slideIds: [slide.id] }, targetDisplays: targets,
+    name: `Emergency: ${headline}`, kind: 'slides', content: { kind: 'slides', slideIds: [slide.id], emergency: true }, targetDisplays: targets,
     priority: 100, startAt: now, endAt, recurrence: null, active: true,
   }, session?.user?.email ?? null);
   await logAudit({ tenantId: tenant.id, userId: session?.user?.id, userEmail: session?.user?.email ?? undefined, action: 'override.emergency', targetType: 'override', targetId: row.id, metadata: { headline, endAt: endAt?.toISOString() ?? null } });

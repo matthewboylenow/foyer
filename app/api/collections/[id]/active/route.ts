@@ -1,5 +1,6 @@
 import { eq, and } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { afterSlideWrite } from '@/lib/overrides/store';
 import { slides, collections } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
 import { logAudit } from '@/lib/auth/session';
@@ -40,6 +41,8 @@ export async function PATCH(
     .set({ active })
     .where(and(eq(slides.tenantId, tenant.id), eq(slides.collectionId, id)))
     .returning({ id: slides.id });
+
+  await afterSlideWrite(tenant.id);
 
   await logAudit({
     tenantId: tenant.id,

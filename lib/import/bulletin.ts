@@ -1,5 +1,6 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { afterSlideWrite } from '@/lib/overrides/store';
 import { slides } from '@/lib/db/schema';
 import type {
   MassScheduleContent,
@@ -357,6 +358,7 @@ async function upsertParishSlide(
   const content = { ...build(base), templateType };
   if (existing) {
     await db.update(slides).set({ content, updatedAt: new Date(), updatedBy: actor }).where(eq(slides.id, existing.id));
+    await afterSlideWrite(tenantId);
     return { id: existing.id, created: false };
   }
   const [row] = await db
