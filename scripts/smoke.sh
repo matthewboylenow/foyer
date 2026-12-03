@@ -10,6 +10,8 @@ export AUTH_SECRET="${AUTH_SECRET:-smoke-only-not-a-real-secret-0000000000}"
 export AUTH_URL="http://localhost:$PORT"
 export AUTH_DEV_BYPASS=0
 export NEXT_TELEMETRY_DISABLED=1
+# Live state in-process: the smoke test must not need Redis.
+export LIVE_STORE="${LIVE_STORE:-memory}"
 node_modules/.bin/next start -p "$PORT" > /tmp/foyer-smoke-server.log 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null || true' EXIT

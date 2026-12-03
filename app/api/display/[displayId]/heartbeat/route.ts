@@ -1,7 +1,10 @@
+import { and, eq, isNotNull } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { displays, type DisplayViewport } from '@/lib/db/schema';
-import { eq } from 'drizzle-orm';
-import { computePlaylistVersion, resolveOutage } from '@/lib/fleet';
+import { displays } from '@/lib/db/schema';
+import { resolveOutage, computePlaylistVersion, getDisplayCached } from '@/lib/fleet';
+import { liveDegraded } from '@/lib/live';
+import { heartbeat } from '@/lib/live/state';
+import type { DisplayViewport } from '@/lib/db/schema';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
@@ -19,18 +22,18 @@ function parseViewport(v: unknown): DisplayViewport | null {
  *
  * Body: { slideId: string | null, viewport?: { w, h, dpr } }
  *
- * Called by the TV player once a minute (not on every slide change — that
- * was ~6,500 requests per display per day). Unauthenticated by design —
- * the displayId itself is the credential (it's a UUID embedded in the
- * kiosk URL, same trust model as the GET endpoint that serves slides).
+ * Called by the TV player once a minute (every ten minutes in quiet
+ * hours). Unauthenticated by design for now: the displayId is the
+ * credential, the same trust model as the GET that serves slides. Per-
+ * device player keys arrive with the devices table (PR 2). Beats closer
+ * than twelve seconds apart are refused (429).
  *
- * Does three things:
- *   1. Records liveness + what's on screen (currentSlideStartedAt only
- *      moves when the slide actually changed, so "time on screen" stays
- *      honest across reloads).
- *   2. Closes an open outage if this display had been marked offline.
- *   3. Answers with the current playlist `version` and a `reload` flag, so
- *      the player can refetch or reload without polling anything else.
+ * One live-store command does all of it: liveness, slide and viewport in,
+ * reload flag out, plus the cached playlist version and the open-outage
+ * flag in the same round trip. Neon is touched only when this beat closes
+ * an open outage, when the version cache has lapsed (once a minute per
+ * display, until PR 3), and once per display to hand over a reload that
+ * was still queued in Neon when the live store took over.
  */
 export async function POST(
   req: Request,
@@ -49,36 +52,54 @@ export async function POST(
     // Empty body — treat as "still alive, no slide change."
   }
 
-  const existing = await db.query.displays.findFirst({
-    where: eq(displays.id, displayId),
-  });
-  if (!existing) {
-    return Response.json({ error: 'Unknown display' }, { status: 404 });
+  const display = await getDisplayCached(displayId);
+  if (!display) {
+    return Response.json({ error: 'Unknown display' }, { status: 404, headers: NO_STORE });
+  }
+  const scope = { tenantId: display.tenantId, id: displayId };
+
+  let r;
+  try {
+    r = await heartbeat(scope, { slideId, viewport }, display, now);
+  } catch (err) {
+    // Store unreachable and the breaker not yet open: answer softly so the
+    // player keeps its playlist and tries again next minute.
+    console.error('[heartbeat] live store failed', err);
+    return Response.json({ ok: false, version: null, reload: false, degraded: true }, { headers: NO_STORE });
+  }
+  if (r.limited) {
+    return Response.json({ error: 'Too many heartbeats' }, { status: 429, headers: NO_STORE });
   }
 
-  const slideChanged = slideId && slideId !== existing.currentSlideId;
-  const prior = existing.viewport;
-  const viewportChanged =
-    !!viewport && (!prior || prior.w !== viewport.w || prior.h !== viewport.h || prior.dpr !== viewport.dpr);
-  const reload = !!existing.reloadRequestedAt;
+  let reload = r.reload;
+  if (r.prev === null) {
+    // First beat the store has seen for this display: hand over a reload
+    // request that may still be sitting in the old Neon column.
+    reload = (await handOverLegacyReload(displayId)) || reload;
+  }
 
-  const [, version] = await Promise.all([
-    db
-      .update(displays)
-      .set({
-        lastHeartbeatAt: now,
-        ...(slideChanged ? { currentSlideId: slideId, currentSlideStartedAt: now } : {}),
-        ...(viewportChanged ? { viewport } : {}),
-        ...(reload ? { reloadRequestedAt: null } : {}),
-      })
-      .where(eq(displays.id, displayId)),
-    computePlaylistVersion(displayId),
-  ]);
+  const version = await computePlaylistVersion(displayId, r.cachedVersion === null ? null : JSON.stringify(r.cachedVersion));
 
-  if (existing.offlineSince) {
+  if (r.offlineSince) {
     // Back from an outage — close it (and email if we had alerted).
-    await resolveOutage(existing, now);
+    await resolveOutage({ ...display, offlineSince: r.offlineSince }, now).catch((err) =>
+      console.error('[heartbeat] resolveOutage failed', err),
+    );
   }
 
-  return Response.json({ ok: true, version, reload }, { headers: NO_STORE });
+  return Response.json({ ok: true, version, reload, degraded: liveDegraded() || undefined }, { headers: NO_STORE });
+}
+
+async function handOverLegacyReload(displayId: string): Promise<boolean> {
+  try {
+    const rows = await db
+      .update(displays)
+      .set({ reloadRequestedAt: null })
+      .where(and(eq(displays.id, displayId), isNotNull(displays.reloadRequestedAt)))
+      .returning({ id: displays.id });
+    return rows.length > 0;
+  } catch (err) {
+    console.error('[heartbeat] legacy reload hand-over failed', err);
+    return false;
+  }
 }

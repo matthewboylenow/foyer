@@ -52,13 +52,38 @@ card shows what each one reports ("renders at 540×960 @2×").
 - Media: everything permanent lives in `public/media` (CDN, included
   transfer). Blob is for one-off uploads only.
 
+## Live state lives in the live store, not Neon
+
+Anything that changes every minute (heartbeats, agent vitals, reload
+flags, queued commands, page-load counts, error-burst counters, short
+caches) goes through `lib/live` (Upstash Redis in production, memory in
+tests and `LIVE_STORE=memory`, a Neon key-value table behind a circuit
+breaker when Redis is down). A player, agent or cron request must not
+read or write Neon on its routine path; Neon is for durable records and
+for state changes (an outage opening, an alert, a command audit). If you
+add a field the dashboard shows every poll, it belongs in the live store.
+
+Every live key is tenant-scoped (`t:<tenantId>:…`); use the `Scope`
+helpers in `lib/live/state.ts`, never raw keys.
+
+## Multi-tenancy
+
+Foyer is built to run more than one parish from one deployment. Every
+query filters by tenant; every admin route checks that the row it touches
+belongs to the session's tenant; live keys, caches, media paths and device
+credentials are tenant-scoped; cron jobs iterate tenants. No parish name,
+time zone, URL or policy is hard-coded in the core: it comes from the
+tenant's settings (the one exception today, `QUIET_TZ`, is on the list to
+move). Do not add billing, registration or plan logic.
+
 ## Cost rules
 
 - Players heartbeat once a minute by day and every ten minutes in quiet
   hours (`QUIET_HOURS`, default 23-6 Eastern); the cron does nothing in
   quiet hours so Neon can sleep. Do not add polling to the player.
-- `computePlaylistVersion` is cached 20 s per instance; publish
-  invalidates it. Keep heartbeat and playlist routes to one query each.
+- `computePlaylistVersion` is cached 60 s in the live store; publish
+  invalidates it. Heartbeat and agent routes read Neon at most once per
+  ten minutes per display (the cached display row).
 - No new background jobs without a reason written in the cron file.
 
 ## Conventions

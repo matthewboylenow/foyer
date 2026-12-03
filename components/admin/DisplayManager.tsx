@@ -49,7 +49,9 @@ const NP_H_PORTRAIT = NP_W_PORTRAIT * (1920 / 1080); // ≈ 284px
 const NP_H_LANDSCAPE = 160;
 const NP_W_LANDSCAPE = NP_H_LANDSCAPE * (1920 / 1080); // ≈ 284px
 
-const STATUS_POLL_MS = 15_000;
+/** Live state comes from Redis now, so 30 s is plenty; and only while the
+ *  tab is visible (a Displays tab left open overnight costs nothing). */
+const STATUS_POLL_MS = 30_000;
 
 function copyToClipboard(text: string) {
   navigator.clipboard.writeText(text).then(
@@ -113,12 +115,17 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
       }
     }
     load();
-    const poll = setInterval(load, STATUS_POLL_MS);
+    const tick = () => {
+      if (document.visibilityState === 'visible') load();
+    };
+    const poll = setInterval(tick, STATUS_POLL_MS);
     const clock = setInterval(() => setNow(Date.now()), 1_000);
+    document.addEventListener('visibilitychange', tick);
     return () => {
       cancelled = true;
       clearInterval(poll);
       clearInterval(clock);
+      document.removeEventListener('visibilitychange', tick);
     };
   }, []);
 
@@ -237,8 +244,16 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
     }
   }
 
+  const degraded = Object.values(status).some((s) => s?.degraded);
+
   return (
     <div className="space-y-4">
+      {degraded && (
+        <div className="border border-amber-300 bg-amber-50 text-amber-900 rounded-xl px-4 py-3 text-sm">
+          Live store degraded: Redis is unreachable, so screen status is coming from the database and updates
+          at most every five minutes. The screens themselves are not affected.
+        </div>
+      )}
       {displays.map((d) => (
         <DisplayCard
           key={d.id}
@@ -571,7 +586,7 @@ function DisplayCard({
                       : status.pendingCommand === 'screenshot'
                         ? 'Screenshot queued'
                         : 'Agent update queued'}
-                  {' · '}sent {ago(status.pendingCommandAt, now)}, the screen picks it up within a minute
+                  {' · '}sent {ago(status.pendingCommandAt, now)}, the screen picks it up within a minute (or it expires after ten)
                 </Notice>
               )}
               {chromiumDown && (

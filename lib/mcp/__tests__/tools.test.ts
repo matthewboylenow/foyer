@@ -48,6 +48,7 @@ vi.mock('@/lib/db/client', () => ({
   },
 }));
 vi.mock('@/lib/fleet', () => ({ getPlayerErrorStats: async () => ({ count: 0, lastAt: null, lastMessage: null }) }));
+vi.mock('@/lib/live/state', () => ({ getPlayerLiveMany: async (scopes: unknown[]) => scopes.map(() => ({ lastBeat: new Date(), slideId: null, slideSince: null, viewport: null })) }));
 vi.mock('@/lib/auth/session', () => ({ logAudit: async (row: { action: string }) => void audit.push(row) }));
 vi.mock('@/lib/publish', () => ({
   publishPlaylist: async (...a: unknown[]) => {

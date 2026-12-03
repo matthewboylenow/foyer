@@ -1,6 +1,9 @@
 import { db } from '@/lib/db/client';
 import { errors } from '@/lib/db/schema';
 import { getCurrentTenant } from '@/lib/tenant';
+import { rateLimit } from '@/lib/live';
+import { getDisplayCached } from '@/lib/fleet';
+import { countPlayerError } from '@/lib/live/state';
 /**
  * POST /api/errors
  *
@@ -39,6 +42,22 @@ export async function POST(req: Request) {
     const displayId = typeof body?.displayId === 'string' ? body.displayId : null;
     const slideId = typeof body?.slideId === 'string' ? body.slideId : null;
     const context = body?.context && typeof body.context === 'object' ? body.context : {};
+
+    // A looping player must not fill the table: twenty reports an hour per
+    // display (and per source for reports without one). The burst counter
+    // the cron reads for alert emails is bumped before the limit so a
+    // flood still trips the alert.
+    let bucket = `src:${source}:${(req.headers.get('x-forwarded-for') ?? 'local').split(',')[0].trim()}`;
+    if (displayId) {
+      const d = await getDisplayCached(displayId).catch(() => null);
+      if (d) {
+        await countPlayerError({ tenantId: d.tenantId, id: d.id }).catch(() => {});
+        bucket = `${d.tenantId}:${d.id}`;
+      }
+    }
+    if (!(await rateLimit(`err:${bucket}`, 20, 3600))) {
+      return Response.json({ ok: false, limited: true }, { status: 200, headers: { 'Cache-Control': 'no-store' } });
+    }
 
     const tenant = await getCurrentTenant();
 
