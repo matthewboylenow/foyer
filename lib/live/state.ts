@@ -1,0 +1,274 @@
+import { live } from './index';
+import type { DisplayViewport } from '@/lib/db/schema';
+import type { AgentInfo, AgentCommand } from '@/lib/db/schema';
+
+/**
+ * Typed access to the live store. Every key is scoped by tenant first
+ * (`t:<tenantId>:…`), so one Redis database can serve many parishes with
+ * no way for one tenant's keys to collide with or enumerate another's.
+ * Display ids are UUIDs, but the tenant prefix is what makes isolation a
+ * property of the key layout rather than of id entropy. Per-device keys
+ * arrive with the devices table (PR 2) under the same prefix.
+ */
+
+const DAY = 24 * 3600;
+
+/** The scope every live key needs: which tenant, which display. */
+export interface Scope {
+  tenantId: string;
+  id: string;
+}
+
+const k = {
+  live: (s: Scope) => `t:${s.tenantId}:d:${s.id}:live`,
+  agent: (s: Scope) => `t:${s.tenantId}:d:${s.id}:agent`,
+  reload: (s: Scope) => `t:${s.tenantId}:d:${s.id}:reload`,
+  cmd: (s: Scope) => `t:${s.tenantId}:d:${s.id}:cmd`,
+  loads: (s: Scope, day: string) => `t:${s.tenantId}:d:${s.id}:loads:${day}`,
+  lastLoad: (s: Scope) => `t:${s.tenantId}:d:${s.id}:lastload`,
+  errs: (s: Scope, bucket: string) => `t:${s.tenantId}:d:${s.id}:errs:${bucket}`,
+  offline: (s: Scope) => `t:${s.tenantId}:d:${s.id}:offline`,
+  cache: (tenantId: string, name: string) => `t:${tenantId}:c:${name}`,
+};
+
+export interface PlayerLive {
+  lastBeat: Date;
+  slideId: string | null;
+  slideSince: Date | null;
+  viewport: DisplayViewport | null;
+}
+
+function num(v: string | null | undefined): number | null {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseLive(h: Record<string, string> | null): PlayerLive | null {
+  if (!h) return null;
+  const lastBeat = num(h.lastBeat);
+  if (lastBeat === null) return null;
+  let viewport: DisplayViewport | null = null;
+  try {
+    viewport = h.viewport ? (JSON.parse(h.viewport) as DisplayViewport) : null;
+  } catch {
+    viewport = null;
+  }
+  const since = num(h.slideSince);
+  return {
+    lastBeat: new Date(lastBeat),
+    slideId: h.slideId || null,
+    slideSince: since === null ? null : new Date(since),
+    viewport,
+  };
+}
+
+/** One heartbeat: merges into the display's live hash. slideSince only
+ *  moves when the slide actually changed, so "on screen for 12 s" stays
+ *  honest across reloads. Returns the state before this beat. */
+export async function recordHeartbeat(
+  scope: Scope,
+  beat: { slideId: string | null; viewport: DisplayViewport | null },
+  now = new Date(),
+): Promise<PlayerLive | null> {
+  const prev = parseLive(await live().hgetall(k.live(scope)));
+  const slideChanged = !!beat.slideId && beat.slideId !== prev?.slideId;
+  const fields: Record<string, string> = { lastBeat: String(now.getTime()) };
+  if (beat.slideId) fields.slideId = beat.slideId;
+  if (slideChanged || !prev?.slideSince) fields.slideSince = String(now.getTime());
+  if (beat.viewport) fields.viewport = JSON.stringify(beat.viewport);
+  await live().hset(k.live(scope), fields, DAY);
+  return prev;
+}
+
+export async function getPlayerLive(scope: Scope): Promise<PlayerLive | null> {
+  return parseLive(await live().hgetall(k.live(scope)));
+}
+
+export async function getPlayerLiveMany(scopes: Scope[]): Promise<(PlayerLive | null)[]> {
+  const rows = await live().hgetallMany(scopes.map(k.live));
+  return rows.map(parseLive);
+}
+
+// ─── Agent ───────────────────────────────────────────────────────────────────
+
+export interface AgentLive {
+  lastSeen: Date;
+  info: AgentInfo;
+}
+
+function parseAgent(h: Record<string, string> | null): AgentLive | null {
+  if (!h) return null;
+  const lastSeen = num(h.lastSeen);
+  if (lastSeen === null) return null;
+  let info: AgentInfo = {};
+  try {
+    info = h.info ? (JSON.parse(h.info) as AgentInfo) : {};
+  } catch {
+    info = {};
+  }
+  return { lastSeen: new Date(lastSeen), info };
+}
+
+/** Returns true when this is the first check-in the store has seen. */
+export async function recordAgent(scope: Scope, info: AgentInfo, now = new Date()): Promise<{ first: boolean }> {
+  const prev = await live().hgetall(k.agent(scope));
+  await live().hset(k.agent(scope), { lastSeen: String(now.getTime()), info: JSON.stringify(info) }, DAY);
+  return { first: !prev };
+}
+
+export async function getAgentLive(scope: Scope): Promise<AgentLive | null> {
+  return parseAgent(await live().hgetall(k.agent(scope)));
+}
+
+export async function getAgentLiveMany(scopes: Scope[]): Promise<(AgentLive | null)[]> {
+  const rows = await live().hgetallMany(scopes.map(k.agent));
+  return rows.map(parseAgent);
+}
+
+// ─── Reload flag and the one-slot command (full state machine: next PR) ─────
+
+const COMMAND_TTL_SEC = 10 * 60;
+
+export async function requestReload(scope: Scope): Promise<void> {
+  await live().set(k.reload(scope), '1', 3600);
+}
+
+/** Read-and-clear. */
+export async function takeReload(scope: Scope): Promise<boolean> {
+  const v = await live().get(k.reload(scope));
+  if (!v) return false;
+  await live().del(k.reload(scope));
+  return true;
+}
+
+export interface QueuedCommand {
+  command: AgentCommand;
+  by: string | null;
+  at: string;
+}
+
+/** One pending command per display; a newer one replaces it. Expires
+ *  after ten minutes so a command queued for an unplugged Pi does not
+ *  run on it next week. */
+export async function queueAgentCommand(scope: Scope, command: AgentCommand, by: string | null, now = new Date()): Promise<void> {
+  const q: QueuedCommand = { command, by, at: now.toISOString() };
+  await live().set(k.cmd(scope), JSON.stringify(q), COMMAND_TTL_SEC);
+}
+
+export async function takeAgentCommand(scope: Scope): Promise<QueuedCommand | null> {
+  const v = await live().get(k.cmd(scope));
+  if (!v) return null;
+  await live().del(k.cmd(scope));
+  try {
+    return JSON.parse(v) as QueuedCommand;
+  } catch {
+    return null;
+  }
+}
+
+export async function peekAgentCommand(scope: Scope): Promise<QueuedCommand | null> {
+  const v = await live().get(k.cmd(scope));
+  if (!v) return null;
+  try {
+    return JSON.parse(v) as QueuedCommand;
+  } catch {
+    return null;
+  }
+}
+
+// ─── Page loads ──────────────────────────────────────────────────────────────
+
+function dayKey(now: Date): string {
+  return now.toISOString().slice(0, 10);
+}
+
+export async function countPageLoad(scope: Scope, userAgent: string | null, now = new Date()): Promise<void> {
+  await live().incr(k.loads(scope, dayKey(now)), 2 * DAY);
+  await live().hset(k.lastLoad(scope), { at: String(now.getTime()), ua: (userAgent ?? '').slice(0, 200) }, 2 * DAY);
+}
+
+export interface LoadStats {
+  /** Page loads today plus yesterday (UTC days), the best cheap stand-in for "last 24 h". */
+  day: number;
+  lastAt: Date | null;
+  lastUserAgent: string | null;
+}
+
+export async function getLoads(scope: Scope, now = new Date()): Promise<LoadStats> {
+  const yesterday = new Date(now.getTime() - DAY * 1000);
+  const [today, prior, last] = await Promise.all([
+    live().get(k.loads(scope, dayKey(now))),
+    live().get(k.loads(scope, dayKey(yesterday))),
+    live().hgetall(k.lastLoad(scope)),
+  ]);
+  const at = num(last?.at);
+  return {
+    day: (num(today) ?? 0) + (num(prior) ?? 0),
+    lastAt: at === null ? null : new Date(at),
+    lastUserAgent: last?.ua || null,
+  };
+}
+
+// ─── Player error bursts and the open-outage flag ───────────────────────────
+
+/** 15-minute buckets, kept for an hour: the cron reads them to decide
+ *  whether a screen is "showing errors" without touching Neon. */
+const ERR_BUCKET_SEC = 15 * 60;
+
+function errBucket(now: Date): string {
+  return String(Math.floor(now.getTime() / 1000 / ERR_BUCKET_SEC));
+}
+
+export async function countPlayerError(scope: Scope, now = new Date()): Promise<void> {
+  await live().incr(k.errs(scope, errBucket(now)), 3600);
+}
+
+/** Errors in the current and previous 15-minute bucket. */
+export async function recentPlayerErrorCount(scope: Scope, now = new Date()): Promise<number> {
+  const b = Number(errBucket(now));
+  const [a, c] = await Promise.all([live().get(k.errs(scope, String(b))), live().get(k.errs(scope, String(b - 1)))]);
+  return (num(a) ?? 0) + (num(c) ?? 0);
+}
+
+/** Mirrors displays.offline_since so the heartbeat can learn "there is an
+ *  open outage to close" without reading Neon on every beat. */
+export async function setOfflineFlag(scope: Scope, since: Date): Promise<void> {
+  await live().set(k.offline(scope), String(since.getTime()), 30 * DAY);
+}
+
+export async function clearOfflineFlag(scope: Scope): Promise<void> {
+  await live().del(k.offline(scope));
+}
+
+export async function getOfflineFlag(scope: Scope): Promise<Date | null> {
+  const v = num(await live().get(k.offline(scope)));
+  return v === null ? null : new Date(v);
+}
+
+// ─── Short JSON caches (history for the dashboard, playlist version) ────────
+
+export async function cached<T>(tenantId: string, name: string, ttlSec: number, compute: () => Promise<T>): Promise<T> {
+  const key = k.cache(tenantId, name);
+  try {
+    const hit = await live().get(key);
+    if (hit) return JSON.parse(hit) as T;
+  } catch (err) {
+    console.error('[live] cache read failed:', (err as Error).message);
+  }
+  const value = await compute();
+  try {
+    await live().set(key, JSON.stringify(value), ttlSec);
+  } catch (err) {
+    console.error('[live] cache write failed:', (err as Error).message);
+  }
+  return value;
+}
+
+export async function uncache(tenantId: string, name: string): Promise<void> {
+  try {
+    await live().del(k.cache(tenantId, name));
+  } catch (err) {
+    console.error('[live] cache delete failed:', (err as Error).message);
+  }
+}

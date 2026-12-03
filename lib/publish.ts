@@ -106,7 +106,7 @@ export async function publishPlaylist(
       .where(and(eq(playlistSnapshots.tenantId, tenantId), lt(playlistSnapshots.publishedAt, oldest)));
   }
 
-  invalidateVersionCache();
+  await invalidateVersionCache(tenantId);
   return created;
 }
 

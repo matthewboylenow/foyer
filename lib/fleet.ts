@@ -10,6 +10,17 @@ import {
   type Outage,
 } from '@/lib/monitoring';
 import { getResend, resolveFromAddress } from '@/lib/email';
+import { live } from '@/lib/live';
+import {
+  cached,
+  clearOfflineFlag,
+  getPlayerLiveMany,
+  queueAgentCommand,
+  recentPlayerErrorCount,
+  requestReload,
+  setOfflineFlag,
+  uncache,
+} from '@/lib/live/state';
 
 /**
  * Server-side fleet helpers: playlist versioning, outage bookkeeping,
@@ -35,21 +46,58 @@ import { getResend, resolveFromAddress } from '@/lib/email';
  * part of the hash — a slide edit still bumps `updated_at`, so the only
  * cost is an occasional refetch that yields an identical playlist.
  */
-/** Two players on one display heartbeat within seconds of each other; a
- *  short cache turns their version checks into one query. Per instance. */
-const versionCache = new Map<string, { at: number; version: string | null }>();
-const VERSION_CACHE_MS = 20_000;
+/**
+ * The version is cached in the live store for VERSION_CACHE_SEC per
+ * display, so every heartbeat in that window shares one Neon query
+ * instead of running its own. Publishing drops the cache for the tenant's
+ * displays. (The versioned-manifest work in PR 3 replaces this with a
+ * pointer that needs no Neon at all.)
+ */
+const VERSION_CACHE_SEC = 60;
 
-export function invalidateVersionCache(): void {
-  versionCache.clear();
+export async function invalidateVersionCache(tenantId: string): Promise<void> {
+  const rows = await db.query.displays.findMany({ where: eq(displays.tenantId, tenantId), columns: { id: true } });
+  await Promise.all(rows.map((d) => uncache(tenantId, `version:${d.id}`)));
 }
 
 export async function computePlaylistVersion(displayId: string): Promise<string | null> {
-  const hit = versionCache.get(displayId);
-  if (hit && Date.now() - hit.at < VERSION_CACHE_MS) return hit.version;
-  const version = await computePlaylistVersionUncached(displayId);
-  versionCache.set(displayId, { at: Date.now(), version });
-  return version;
+  const display = await getDisplayCached(displayId);
+  if (!display) return null;
+  return cached(display.tenantId, `version:${displayId}`, VERSION_CACHE_SEC, () => computePlaylistVersionUncached(displayId));
+}
+
+// ─── Display row cache ───────────────────────────────────────────────────────
+
+/** Columns the public player and agent routes need from the display row. */
+export type DisplayCore = Pick<Display, 'id' | 'tenantId' | 'name' | 'active' | 'orientation' | 'hardware' | 'offlineSince'>;
+
+const DISPLAY_CACHE_SEC = 10 * 60;
+
+/**
+ * The display row, cached in the live store for ten minutes, so the
+ * heartbeat and agent routes answer "is this a real display, which
+ * tenant, is there an open outage" without a Neon read. Anything that
+ * changes those fields (admin edits, outage open/close) calls
+ * invalidateDisplayCache. Unknown ids are cached for a minute so a
+ * mistyped kiosk URL cannot hammer Neon.
+ */
+export async function getDisplayCached(displayId: string): Promise<DisplayCore | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(displayId)) return null;
+  // The cache key must not depend on the tenant we do not know yet, so
+  // display lookups live under a reserved "global" scope.
+  const hit = await cached<{ d: DisplayCore | null }>('global', `display:${displayId}`, DISPLAY_CACHE_SEC, async () => {
+    const row = await db.query.displays.findFirst({
+      where: eq(displays.id, displayId),
+      columns: { id: true, tenantId: true, name: true, active: true, orientation: true, hardware: true, offlineSince: true },
+    });
+    return { d: row ?? null };
+  });
+  if (hit.d?.offlineSince) hit.d.offlineSince = new Date(hit.d.offlineSince);
+  return hit.d;
+}
+
+export async function invalidateDisplayCache(displayId: string): Promise<void> {
+  await uncache('global', `display:${displayId}`);
 }
 
 async function computePlaylistVersionUncached(displayId: string): Promise<string | null> {
@@ -114,20 +162,21 @@ async function computePlaylistVersionUncached(displayId: string): Promise<string
  * outage, open one. Idempotent. Returns the display with `offlineSince`
  * reflecting the new state.
  */
-export async function noteOfflineIfSilent(display: Display, now = new Date()): Promise<Display> {
+export async function noteOfflineIfSilent(display: Display, lastBeat: Date | null, now = new Date()): Promise<Display> {
   if (display.offlineSince) return display;
   if (!display.active) return display;
-  const lastMs = display.lastHeartbeatAt ? new Date(display.lastHeartbeatAt).getTime() : null;
   // A display that has never heart-beat is "not set up yet", not an outage.
+  const lastMs = lastBeat?.getTime() ?? (display.lastHeartbeatAt ? new Date(display.lastHeartbeatAt).getTime() : null);
   if (lastMs === null) return display;
   if ((now.getTime() - lastMs) / 1000 <= offlineAfterSec(now)) return display;
 
   const since = new Date(lastMs);
   // Guard against a concurrent writer (cron + status request at once):
-  // only claim the outage if offline_since is still null.
+  // only claim the outage if offline_since is still null. The last beat
+  // is persisted here, the one durable "last seen" Neon keeps.
   const [updated] = await db
     .update(displays)
-    .set({ offlineSince: since })
+    .set({ offlineSince: since, lastHeartbeatAt: since })
     .where(and(eq(displays.id, display.id), isNull(displays.offlineSince)))
     .returning();
   if (!updated) return display;
@@ -138,6 +187,8 @@ export async function noteOfflineIfSilent(display: Display, now = new Date()): P
     kind: 'offline',
     at: since,
   });
+  const scope = { tenantId: display.tenantId, id: display.id };
+  await Promise.all([setOfflineFlag(scope, since), invalidateDisplayCache(display.id)]);
   return updated;
 }
 
@@ -146,8 +197,10 @@ export async function noteOfflineIfSilent(display: Display, now = new Date()): P
  * checks in. Closes the outage and, if a "down" alert had gone out, sends
  * the matching "back" email. Fire-and-forget safe.
  */
-export async function resolveOutage(display: Display, now = new Date()): Promise<void> {
+export async function resolveOutage(display: DisplayCore, now = new Date()): Promise<void> {
   if (!display.offlineSince) return;
+  const scope = { tenantId: display.tenantId, id: display.id };
+  await Promise.all([clearOfflineFlag(scope), invalidateDisplayCache(display.id)]);
 
   const [open] = await db
     .select()
@@ -174,7 +227,8 @@ export async function resolveOutage(display: Display, now = new Date()): Promise
       .where(eq(displayEvents.id, open.id));
     if (open.alertedAt) {
       const downFor = (now.getTime() - new Date(open.at).getTime()) / 1000;
-      await sendDisplayAlert(display, 'up', { downForSec: downFor }).catch((err) =>
+      const full = await db.query.displays.findFirst({ where: eq(displays.id, display.id) });
+      if (full) await sendDisplayAlert(full, 'up', { downForSec: downFor }).catch((err) =>
         console.error('[fleet] recovery email failed', err),
       );
     }
@@ -209,54 +263,10 @@ export async function getRecentEvents(displayId: string, limit = 12): Promise<Di
 }
 
 // ─── Page loads ──────────────────────────────────────────────────────────────
+// Counted in the live store now (lib/live/state.ts countPageLoad). The old
+// display_events rows of kind 'load' are swept by the cron until gone.
 
-/** Keep page-load events this long; older ones are pruned by the cron. */
 export const LOAD_EVENT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
-
-/**
- * The player page started fresh: its first playlist fetch carries no
- * If-None-Match. Counting these per day tells us whether a kiosk is
- * reloading the page on its own (and re-downloading every background
- * image and video each time), which no amount of in-page caching fixes.
- */
-export async function recordPageLoad(
-  display: Pick<Display, 'id' | 'tenantId'>,
-  userAgent: string | null,
-): Promise<void> {
-  await db.insert(displayEvents).values({
-    tenantId: display.tenantId,
-    displayId: display.id,
-    kind: 'load',
-    meta: { userAgent: userAgent ? userAgent.slice(0, 200) : null },
-  });
-}
-
-export interface LoadStats {
-  /** Fresh page loads in the window. */
-  count: number;
-  lastAt: Date | null;
-  lastUserAgent: string | null;
-}
-
-export async function getLoadStats(displayId: string, windowMs: number, now = Date.now()): Promise<LoadStats> {
-  const from = new Date(now - windowMs);
-  const [agg] = await db
-    .select({ n: count() })
-    .from(displayEvents)
-    .where(and(eq(displayEvents.displayId, displayId), eq(displayEvents.kind, 'load'), gte(displayEvents.at, from)));
-  const [last] = await db
-    .select({ at: displayEvents.at, meta: displayEvents.meta })
-    .from(displayEvents)
-    .where(and(eq(displayEvents.displayId, displayId), eq(displayEvents.kind, 'load')))
-    .orderBy(desc(displayEvents.at))
-    .limit(1);
-  const ua = (last?.meta as { userAgent?: unknown } | null)?.userAgent;
-  return {
-    count: Number(agg?.n ?? 0),
-    lastAt: last?.at ? new Date(last.at) : null,
-    lastUserAgent: typeof ua === 'string' ? ua : null,
-  };
-}
 
 export interface PlayerErrorStats {
   /** Error reports from this display's player in the window. */
@@ -313,6 +323,9 @@ const ERROR_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
 export async function alertOnPlayerErrors(all: Display[], now = new Date()): Promise<number> {
   let sent = 0;
   for (const d of all) {
+    // Cheap check first (live-store counters); Neon only for a real burst.
+    const liveCount = await recentPlayerErrorCount({ tenantId: d.tenantId, id: d.id }, now);
+    if (liveCount < ERROR_BURST_COUNT) continue;
     const stats = await getPlayerErrorStats(d.id, ERROR_BURST_WINDOW_MS, now.getTime());
     if (stats.count < ERROR_BURST_COUNT) continue;
     const [recent] = await db
@@ -364,17 +377,10 @@ export async function queueCommand(
   by: string | null,
   now = new Date(),
 ): Promise<void> {
+  const scope = { tenantId: display.tenantId, id: display.id };
   const isPi = display.hardware === 'pi';
-  await db
-    .update(displays)
-    .set(
-      isPi
-        ? { pendingCommand: command, pendingCommandAt: now, pendingCommandBy: by }
-        : command === 'reload'
-          ? { reloadRequestedAt: now }
-          : { pendingCommand: command, pendingCommandAt: now, pendingCommandBy: by },
-    )
-    .where(eq(displays.id, display.id));
+  if (!isPi && command === 'reload') await requestReload(scope);
+  else await queueAgentCommand(scope, command, by, now);
   await db.insert(displayEvents).values({
     tenantId: display.tenantId,
     displayId: display.id,
@@ -456,16 +462,21 @@ export async function sendDisplayAlert(
  * where needed and send "down" alerts once the tenant's threshold has
  * passed. Returns counts for the cron's JSON response.
  */
-export async function runDisplayCheck(now = new Date()): Promise<{ checked: number; newOutages: number; alerted: number; errorAlerts?: number; quiet?: boolean }> {
+export async function runDisplayCheck(now = new Date()): Promise<{ checked: number; newOutages: number; alerted: number; errorAlerts?: number; quiet?: boolean; housekeeping?: boolean }> {
   // Overnight the lobby is dark and the players beat slowly; touching the
   // database every five minutes would only keep it awake.
   if (isQuietHour(now)) return { checked: 0, newOutages: 0, alerted: 0, quiet: true };
 
-  const all = await db.query.displays.findMany({ where: eq(displays.active, true) });
+  // The active display list is cached in the live store for ten minutes:
+  // a quiet five-minute run reads Redis only.
+  const all = await cached<Display[]>('global', 'displays:active', 10 * 60, () =>
+    db.query.displays.findMany({ where: eq(displays.active, true) }),
+  );
+  const lives = await getPlayerLiveMany(all.map((d) => ({ tenantId: d.tenantId, id: d.id })));
+
   let newOutages = 0;
   let alerted = 0;
-  await pruneLoadEvents(now).catch((err) => console.error('[fleet] prune load events failed', err));
-  await pruneOldErrors(now).catch((err) => console.error('[fleet] prune errors failed', err));
+  const housekeeping = await dailyHousekeeping(now);
   const errorAlerts = await alertOnPlayerErrors(all, now).catch((err) => {
     console.error('[fleet] error alerts failed', err);
     return 0;
@@ -473,9 +484,9 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
 
   const settingsByTenant = new Map<string, Settings | undefined>();
 
-  for (const d of all) {
+  for (const [i, d] of all.entries()) {
     const before = d.offlineSince;
-    const after = await noteOfflineIfSilent(d, now);
+    const after = await noteOfflineIfSilent(d, lives[i]?.lastBeat ?? null, now);
     if (!before && after.offlineSince) newOutages++;
     if (!after.offlineSince) continue;
 
@@ -523,5 +534,32 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
     }
   }
 
-  return { checked: all.length, newOutages, alerted, errorAlerts };
+  return { checked: all.length, newOutages, alerted, errorAlerts, housekeeping: housekeeping || undefined };
+}
+
+/**
+ * Once a day (first cron run after 06:00): prune old error reports and the
+ * legacy page-load events, and sweep expired rows out of the degraded-mode
+ * key-value table. Guarded by a live-store key so the other 200 runs a day
+ * do nothing.
+ */
+export async function dailyHousekeeping(now = new Date()): Promise<boolean> {
+  const day = now.toISOString().slice(0, 10);
+  const claimed = await live().incr(`global:housekeeping:${day}`, 2 * 24 * 3600);
+  if (claimed !== 1) return false;
+  await pruneOldErrors(now).catch((err) => console.error('[fleet] prune errors failed', err));
+  await pruneLegacyLoadEvents(now).catch((err) => console.error('[fleet] prune load events failed', err));
+  await db.execute(sql`delete from live_kv where expires_at is not null and expires_at < now()`).catch((err) =>
+    console.error('[fleet] live_kv sweep failed', err),
+  );
+  return true;
+}
+
+export async function pruneLegacyLoadEvents(now = new Date()): Promise<number> {
+  const cutoff = new Date(now.getTime() - LOAD_EVENT_RETENTION_MS);
+  const rows = await db
+    .delete(displayEvents)
+    .where(and(eq(displayEvents.kind, 'load'), lt(displayEvents.at, cutoff)))
+    .returning({ id: displayEvents.id });
+  return rows.length;
 }

@@ -247,6 +247,15 @@ one email when a screen stops checking in, one when it is back, and one
 when a screen's player reports three or more errors in fifteen minutes
 (at most hourly per screen).
 
+**Live store.** Heartbeats, agent vitals, queued commands and the
+dashboard's live state are kept in Upstash Redis (Vercel Marketplace;
+`UPSTASH_REDIS_REST_URL` and `_TOKEN`, or the `KV_REST_API_*` names the
+integration sets). Without those variables production uses the `live_kv`
+table in Neon; `LIVE_STORE=memory|neon|upstash` overrides. If Redis is
+unreachable a circuit breaker serves from Neon with writes budgeted to
+one per key per five minutes, and the Displays page shows "live store
+degraded" until Redis is back.
+
 **Quiet hours.** Between `QUIET_HOURS` (default `23-6`, Eastern) players
 heartbeat every ten minutes instead of every minute and the outage cron
 stands down, so the database can suspend overnight. Offline thresholds

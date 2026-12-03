@@ -1,5 +1,6 @@
 import { getEligibleSlides, getDisplayById } from '@/lib/db/queries';
-import { computePlaylistVersion, recordPageLoad } from '@/lib/fleet';
+import { computePlaylistVersion } from '@/lib/fleet';
+import { countPageLoad } from '@/lib/live/state';
 import { QUIET_HEARTBEAT_SEC, parseQuietHours } from '@/lib/monitoring';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -36,9 +37,11 @@ export async function GET(
     ]);
     const orientation = display?.orientation === 'landscape' ? 'landscape' : 'portrait';
     // No If-None-Match means the page just started (the player always sends
-    // one once it knows a version). Count it; see recordPageLoad.
+    // one once it knows a version). Count it in the live store; the
+    // Displays card shows loads per day so a kiosk that reloads itself
+    // every few minutes is visible.
     if (!ifNoneMatch && display) {
-      void recordPageLoad(display, req.headers.get('user-agent')).catch(() => {});
+      void countPageLoad({ tenantId: display.tenantId, id: display.id }, req.headers.get('user-agent')).catch(() => {});
     }
     const quiet = parseQuietHours();
     return Response.json(

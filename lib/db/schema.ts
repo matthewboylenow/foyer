@@ -248,6 +248,20 @@ export const slides = pgTable('slides', {
  * until the next publish. Before the first publish the player falls back
  * to the live rows, which is how v1 through v22 behaved.
  */
+/**
+ * Degraded-mode live store (see lib/live/neon-kv.ts): the same key/value
+ * shape as Redis, used only while Redis is unreachable. Rows expire; the
+ * cron sweeps them. Never read by application code outside lib/live.
+ */
+export const liveKv = pgTable('live_kv', {
+  key: text('key').primaryKey(),
+  /** 's' string, 'h' hash */
+  kind: text('kind').notNull(),
+  value: jsonb('value'),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [index('live_kv_expires_idx').on(t.expiresAt)]);
+
 export const playlistSnapshots = pgTable('playlist_snapshots', {
   id: uuid('id').primaryKey().defaultRandom(),
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id),

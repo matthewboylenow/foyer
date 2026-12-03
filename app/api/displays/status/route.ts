@@ -4,7 +4,9 @@ import { displays, slides, media, settings, type SlideWithContent } from '@/lib/
 import type { AgentInfo, DisplayEvent, DisplayViewport } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
-import { getLoadStats, getOutages, getPlayerErrorStats, getRecentEvents, noteOfflineIfSilent } from '@/lib/fleet';
+import { getOutages, getPlayerErrorStats, getRecentEvents, noteOfflineIfSilent } from '@/lib/fleet';
+import { liveDegraded } from '@/lib/live';
+import { cached, getAgentLiveMany, getLoads, getPlayerLiveMany, peekAgentCommand } from '@/lib/live/state';
 import {
   agentStatus,
   historyStrip,
@@ -13,11 +15,14 @@ import {
   type Bucket,
   type LiveStatus,
 } from '@/lib/monitoring';
+import type { Outage } from '@/lib/monitoring';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** History strip: 7 days in 2-hour buckets. */
 const STRIP_WINDOW_MS = 7 * DAY_MS;
 const STRIP_BUCKETS = 84;
+/** Outages, events and error stats come from Neon; cache them this long. */
+const HISTORY_CACHE_SEC = 60;
 
 export interface DisplayStatusPayload {
   id: string;
@@ -43,21 +48,31 @@ export interface DisplayStatusPayload {
   uptime: { day: number | null; week: number | null; month: number | null };
   strip: Bucket[];
   events: DisplayEvent[];
-  /** Fresh page loads in the last 24h, and who did the last one. */
+  /** Fresh page loads in the last ~24h, and who did the last one. */
   loads: { day: number; lastAt: string | null; lastUserAgent: string | null };
   /** Errors the player reported in the last hour. 0 is the only good number. */
   playerErrors: { hour: number; lastAt: string | null; lastMessage: string | null };
   /** The browser's viewport as last reported by the heartbeat. */
   viewport: DisplayViewport | null;
+  /** True while Redis is unreachable and live state is served from Neon. */
+  degraded: boolean;
+}
+
+interface History {
+  outages: { start: string; end: string | null }[];
+  events: DisplayEvent[];
+  playerErrors: { count: number; lastAt: string | null; lastMessage: string | null };
 }
 
 /**
  * GET /api/displays/status
  *
- * Everything the Displays page needs for every screen: live status, what's
- * on screen, Pi vitals, uptime history and recent events. Polled every 15s
- * while the page is open. Also performs lazy outage detection so the UI
- * is right even if the cron isn't running.
+ * Everything the Displays page needs for every screen. Live state
+ * (heartbeat, current slide, agent vitals, queued command, page loads)
+ * comes from the live store; history (outages, events, error reports)
+ * from Neon, cached for a minute. Polled every 30 s while the page is
+ * visible. Also performs lazy outage detection so the UI is right even
+ * if the cron isn't running.
  */
 export async function GET() {
   const session = await auth();
@@ -74,12 +89,19 @@ export async function GET() {
   const rawRows = await db.query.displays.findMany({
     where: eq(displays.tenantId, tenant.id),
   });
+  const scopes = rawRows.map((d) => ({ tenantId: tenant.id, id: d.id }));
+  const [lives, agents, commands, loads] = await Promise.all([
+    getPlayerLiveMany(scopes),
+    getAgentLiveMany(scopes),
+    Promise.all(scopes.map((s) => peekAgentCommand(s))),
+    Promise.all(scopes.map((s) => getLoads(s, nowDate))),
+  ]);
   // Lazy outage detection (idempotent; the cron does the same).
-  const rows = await Promise.all(rawRows.map((d) => noteOfflineIfSilent(d, nowDate)));
+  const rows = await Promise.all(rawRows.map((d, i) => noteOfflineIfSilent(d, lives[i]?.lastBeat ?? null, nowDate)));
 
   // Pull the set of current slides referenced by these displays in one query.
-  const slideIds = rows
-    .map((r) => r.currentSlideId)
+  const slideIds = lives
+    .map((l) => l?.slideId ?? null)
     .filter((id): id is string => Boolean(id));
   const slideRows = slideIds.length
     ? await db.query.slides.findMany({ where: inArray(slides.id, slideIds) })
@@ -108,18 +130,28 @@ export async function GET() {
     : [];
   const mediaMap = new Map(mediaRows.map((m) => [m.id, m.blobUrl]));
 
-  // Outage history + recent events, per display, in parallel.
+  // Outage history + recent events + error stats, per display, cached.
   const history = await Promise.all(
-    rows.map(async (d) => ({
-      outages: await getOutages(d.id, 30 * DAY_MS, now),
-      events: await getRecentEvents(d.id, 12),
-      loads: await getLoadStats(d.id, DAY_MS, now),
-      playerErrors: await getPlayerErrorStats(d.id, 60 * 60 * 1000, now),
-    })),
+    rows.map((d) =>
+      cached<History>(tenant.id, `history:${d.id}`, HISTORY_CACHE_SEC, async () => {
+        const [outages, events, errs] = await Promise.all([
+          getOutages(d.id, 30 * DAY_MS, now),
+          getRecentEvents(d.id, 12),
+          getPlayerErrorStats(d.id, 60 * 60 * 1000, now),
+        ]);
+        return {
+          outages: outages.map((o) => ({ start: o.start.toISOString(), end: o.end?.toISOString() ?? null })),
+          events,
+          playerErrors: { count: errs.count, lastAt: errs.lastAt?.toISOString() ?? null, lastMessage: errs.lastMessage },
+        };
+      }),
+    ),
   );
 
   const result: DisplayStatusPayload[] = rows.map((d, i) => {
-    const slide = d.currentSlideId ? slideMap.get(d.currentSlideId) ?? null : null;
+    const liveState = lives[i];
+    const agent = agents[i];
+    const slide = liveState?.slideId ? slideMap.get(liveState.slideId) ?? null : null;
     const orientation = d.orientation === 'landscape' ? 'landscape' : 'portrait';
     // Pick the orientation-appropriate content slot so the now-playing
     // thumb matches what the TV is actually rendering.
@@ -166,9 +198,14 @@ export async function GET() {
       ? { ...slide, content: effectiveContent }
       : slide;
 
-    const { outages, events, loads, playerErrors } = history[i];
+    const h = history[i];
+    const outages: Outage[] = h.outages.map((o) => ({ start: new Date(o.start), end: o.end ? new Date(o.end) : null }));
     const since = d.createdAt ? new Date(d.createdAt) : null;
     const iso = (v: Date | string | null | undefined) => (v ? new Date(v).toISOString() : null);
+    // Last seen: the live beat if we have one, else what Neon kept at the
+    // moment the outage opened.
+    const lastBeat = liveState?.lastBeat ?? (d.lastHeartbeatAt ? new Date(d.lastHeartbeatAt) : null);
+    const agentSeen = agent?.lastSeen ?? (d.agentLastSeenAt ? new Date(d.agentLastSeenAt) : null);
 
     return {
       id: d.id,
@@ -177,22 +214,22 @@ export async function GET() {
       active: d.active,
       orientation,
       hardware: (d.hardware === 'pi' || d.hardware === 'optisigns' ? d.hardware : 'browser'),
-      status: playerStatus(d.lastHeartbeatAt, now),
-      lastHeartbeatAt: iso(d.lastHeartbeatAt),
+      status: playerStatus(lastBeat, now),
+      lastHeartbeatAt: iso(lastBeat),
       offlineSince: iso(d.offlineSince),
-      currentSlideStartedAt: iso(d.currentSlideStartedAt),
+      currentSlideStartedAt: iso(liveState?.slideSince ?? null),
       currentSlide: slideForResponse
         ? ({ ...(slideForResponse as SlideWithContent), resolvedMedia } as SlideWithContent & {
             resolvedMedia?: Record<string, string>;
           })
         : null,
       agent: {
-        status: agentStatus(d.agentLastSeenAt, now),
-        lastSeenAt: iso(d.agentLastSeenAt),
-        info: (d.agentInfo as AgentInfo | null) ?? null,
+        status: agentStatus(agentSeen, now),
+        lastSeenAt: iso(agentSeen),
+        info: agent?.info ?? (d.agentInfo as AgentInfo | null) ?? null,
       },
-      pendingCommand: d.pendingCommand ?? null,
-      pendingCommandAt: iso(d.pendingCommandAt),
+      pendingCommand: commands[i]?.command ?? null,
+      pendingCommandAt: commands[i]?.at ?? null,
       screenshotUrl: d.screenshotUrl ?? null,
       screenshotAt: iso(d.screenshotAt),
       uptime: {
@@ -201,10 +238,11 @@ export async function GET() {
         month: uptimePercent(outages, 30 * DAY_MS, { now, since }),
       },
       strip: historyStrip(outages, STRIP_WINDOW_MS, STRIP_BUCKETS, { now, since }),
-      loads: { day: loads.count, lastAt: loads.lastAt?.toISOString() ?? null, lastUserAgent: loads.lastUserAgent },
-      playerErrors: { hour: playerErrors.count, lastAt: playerErrors.lastAt?.toISOString() ?? null, lastMessage: playerErrors.lastMessage },
-      viewport: d.viewport ?? null,
-      events,
+      loads: { day: loads[i].day, lastAt: iso(loads[i].lastAt), lastUserAgent: loads[i].lastUserAgent },
+      playerErrors: { hour: h.playerErrors.count, lastAt: h.playerErrors.lastAt, lastMessage: h.playerErrors.lastMessage },
+      events: h.events,
+      viewport: liveState?.viewport ?? d.viewport ?? null,
+      degraded: liveDegraded(),
     };
   });
 

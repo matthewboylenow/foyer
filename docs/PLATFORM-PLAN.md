@@ -104,6 +104,17 @@ alert.
 
 ## 2. Target architecture
 
+**Multi-tenant from the foundation.** Foyer may later be offered to other
+parishes through Adventii Media; Saint Helen is the first production
+tenant. No billing, registration or plan logic is built now, but every
+layer below is tenant-scoped so none of it needs a rewrite later:
+Postgres rows carry `tenant_id` and every admin route checks ownership;
+live-store keys are `t:<tenantId>:…`; caches are per tenant; media paths
+and device credentials include the tenant; cron jobs iterate tenants;
+alert settings, quiet hours and time zone, branding and URLs come from
+tenant settings rather than constants (the remaining constant, the quiet-
+hours time zone, moves to settings in PR 3).
+
 **Neon** holds what must survive and be audited: tenants, users, displays,
 devices, slides, collections, snapshots, overrides, schedules, media
 metadata (now with sha256 and size), outage history, command audit, audit

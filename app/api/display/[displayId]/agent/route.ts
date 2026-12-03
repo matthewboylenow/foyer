@@ -2,6 +2,9 @@ import { db } from '@/lib/db/client';
 import { displays, displayEvents } from '@/lib/db/schema';
 import type { AgentInfo } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
+import { getDisplayCached, invalidateDisplayCache } from '@/lib/fleet';
+import { rateLimit } from '@/lib/live';
+import { recordAgent, takeAgentCommand } from '@/lib/live/state';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
@@ -14,9 +17,13 @@ const NO_STORE = { 'Cache-Control': 'no-store' };
  * Body: AgentInfo (all fields optional).
  * Reply: { ok: true, command: 'reboot' | 'reload' | 'screenshot' | 'update' | null }
  *
- * Same trust model as the heartbeat: the display UUID is the credential.
- * The command is cleared the moment it is handed out, so a flaky network
- * can't replay a reboot.
+ * Trust model today: the display UUID. Bearer tokens per device and the
+ * full command state machine (ids, expiry, acks) are PR 2; this route
+ * keeps the v1 agent working unchanged until then.
+ *
+ * Vitals go to the live store, never to Neon. Neon is written exactly
+ * once per device: the first check-in flips hardware to 'pi' and records
+ * the install event. A queued command is handed out once and cleared.
  */
 export async function POST(
   req: Request,
@@ -24,6 +31,10 @@ export async function POST(
 ) {
   const { displayId } = await params;
   const now = new Date();
+
+  if (!(await rateLimit(`agent:${displayId}`, 4, 60))) {
+    return Response.json({ error: 'Too many check-ins' }, { status: 429, headers: NO_STORE });
+  }
 
   let info: AgentInfo = {};
   try {
@@ -33,23 +44,14 @@ export async function POST(
     // Empty or malformed body — still counts as a check-in.
   }
 
-  const existing = await db.query.displays.findFirst({ where: eq(displays.id, displayId) });
-  if (!existing) return Response.json({ error: 'Unknown display' }, { status: 404 });
+  const existing = await getDisplayCached(displayId);
+  if (!existing) return Response.json({ error: 'Unknown display' }, { status: 404, headers: NO_STORE });
 
-  const command = existing.pendingCommand ?? null;
-  const firstCheckIn = !existing.agentLastSeenAt;
+  const scope = { tenantId: existing.tenantId, id: displayId };
+  const [{ first }, queued] = await Promise.all([recordAgent(scope, info, now), takeAgentCommand(scope)]);
 
-  await db
-    .update(displays)
-    .set({
-      agentLastSeenAt: now,
-      agentInfo: info,
-      hardware: 'pi',
-      ...(command ? { pendingCommand: null, pendingCommandAt: null, pendingCommandBy: null } : {}),
-    })
-    .where(eq(displays.id, displayId));
-
-  if (firstCheckIn) {
+  if (first && existing.hardware !== 'pi') {
+    await db.update(displays).set({ hardware: 'pi', agentLastSeenAt: now }).where(eq(displays.id, displayId));
     await db.insert(displayEvents).values({
       tenantId: existing.tenantId,
       displayId,
@@ -57,9 +59,10 @@ export async function POST(
       at: now,
       meta: { hostname: info.hostname ?? null, model: info.model ?? null },
     });
+    await invalidateDisplayCache(displayId);
   }
 
-  return Response.json({ ok: true, command }, { headers: NO_STORE });
+  return Response.json({ ok: true, command: queued?.command ?? null }, { headers: NO_STORE });
 }
 
 /** Keep only known keys, coerce types, and cap string lengths. */
@@ -92,6 +95,6 @@ function sanitize(body: Record<string, unknown>): AgentInfo {
     chromiumRunning: bool('chromiumRunning'),
     throttled: str('throttled', 32),
   };
-  // Drop undefined keys so the jsonb stays tidy.
+  // Drop undefined keys so the hash stays tidy.
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as AgentInfo;
 }

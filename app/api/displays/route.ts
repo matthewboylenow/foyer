@@ -1,4 +1,6 @@
 import { db } from '@/lib/db/client';
+import { invalidateDisplayCache } from '@/lib/fleet';
+import { uncache } from '@/lib/live/state';
 import { displays } from '@/lib/db/schema';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
@@ -25,6 +27,9 @@ export async function POST(req: Request) {
       orientation: normalizedOrientation,
     })
     .returning();
+  // The cron's active-display list and the player route's display cache.
+  await uncache('global', 'displays:active');
+  await invalidateDisplayCache(created.id);
 
   return Response.json(created, { status: 201 });
 }
