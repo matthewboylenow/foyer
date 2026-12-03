@@ -30,6 +30,8 @@ export interface BeatRequest {
   viewport: string | null;
   /** The enrolled device behind this beat (player key), or null. */
   deviceId: string | null;
+  /** Manifest version the player says it is playing, or null to leave it. */
+  activeVersion: string | null;
   /** Beats closer together than this are refused (rate limit without a counter). */
   minIntervalMs: number;
   /** The hash expires this long after the beat (so a display that is gone stops leaving a hash behind). */
@@ -96,6 +98,7 @@ export function beatFields(prev: Fields | null, req: BeatRequest): Fields {
   if (slideChanged || !prev?.slideSince) fields.slideSince = String(req.now);
   if (req.viewport) fields.viewport = req.viewport;
   if (req.deviceId) fields.deviceId = req.deviceId;
+  if (req.activeVersion) fields.activeVersion = req.activeVersion;
   return fields;
 }
 
@@ -134,6 +137,7 @@ export class MemoryStore implements LiveStore {
   async del(key: string) {
     this.strings.delete(key);
     this.hashes.delete(key);
+    this.lists.delete(key);
   }
   async getdel(key: string) {
     const v = await this.get(key);
@@ -170,7 +174,7 @@ export class MemoryStore implements LiveStore {
   async checkin(req: CheckinRequest): Promise<CheckinResult> {
     const prev = await this.hgetall(req.agentKey);
     const gets = await this.mget(req.getKeys);
-    if (beatLimited(prev ? { lastBeat: prev.lastSeen } : null, { ...req, liveKey: '', reloadKey: '', slideId: null, viewport: null, deviceId: null })) {
+    if (beatLimited(prev ? { lastBeat: prev.lastSeen } : null, { ...req, liveKey: '', reloadKey: '', slideId: null, viewport: null, deviceId: null, activeVersion: null })) {
       return { limited: true, first: false, command: null, gets, prev };
     }
     await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);

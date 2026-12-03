@@ -1,0 +1,193 @@
+import { eq, inArray } from 'drizzle-orm';
+import { db } from '@/lib/db/client';
+import { displays, media, playlistSnapshots, settings } from '@/lib/db/schema';
+import type { SlideContent, SlideOrientation, SnapshotSlide } from '@/lib/db/schema';
+import type { EligibleSlide } from '@/lib/db/queries';
+import { live } from '@/lib/live';
+import { QUIET_HEARTBEAT_SEC, parseQuietHours } from '@/lib/monitoring';
+import { isWithinSchedule } from '@/lib/publish';
+import { canonicalDoc, versionOf, MANIFEST_SCHEMA, type VersionDoc } from './pointer';
+
+/**
+ * A manifest is everything one display needs to play: the slides in
+ * effect for its version (with media URLs resolved), the slides that will
+ * come into effect later (so a device can cache their media ahead of
+ * time), the tenant theme, and the quiet-hours policy. It is a pure
+ * function of its version document, so the immutable URL
+ * /api/manifest/<displayId>/<version>.json always returns the same bytes.
+ *
+ * Built from Neon once per version (on the first CDN miss), then kept in
+ * the live store for a month; the version document is kept alongside so
+ * a region that misses both can rebuild it.
+ */
+
+export interface ManifestTheme {
+  navy: string;
+  rust: string;
+  cream: string;
+  gold: string;
+  fontPair: string;
+  logoUrl: string | null;
+}
+
+export interface Manifest {
+  version: string;
+  displayId: string;
+  orientation: SlideOrientation;
+  slides: EligibleSlide[];
+  /** Dated slides whose window opens after this version's boundary. */
+  upcoming: EligibleSlide[];
+  theme: ManifestTheme;
+  quietHours: { from: number; to: number; tz: string; heartbeatSec: number } | null;
+  /** Every media URL the slides (current and upcoming) reference. */
+  media: { url: string }[];
+}
+
+const MANIFEST_TTL_SEC = 30 * 24 * 3600;
+const manifestKey = (version: string) => `manifest:${version}`;
+const docKey = (version: string) => `vdoc:${version}`;
+
+function pickContent(slide: { content: unknown; contentLandscape: unknown }, orientation: SlideOrientation): SlideContent | null {
+  const raw = orientation === 'landscape' ? slide.contentLandscape : slide.content;
+  if (!raw || typeof raw !== 'object' || Object.keys(raw as object).length === 0) return null;
+  return raw as SlideContent;
+}
+
+const MEDIA_KEYS = ['logoMediaId', 'bgImageMediaId', 'bgVideoMediaId', 'phoneMockupMediaId', 'imageMediaId'] as const;
+const MEDIA_OUT: Record<(typeof MEDIA_KEYS)[number], string> = {
+  logoMediaId: 'logoUrl',
+  bgImageMediaId: 'bgImageUrl',
+  bgVideoMediaId: 'bgVideoUrl',
+  phoneMockupMediaId: 'phoneMockupUrl',
+  imageMediaId: 'imageUrl',
+};
+
+/** Build the manifest for a version document from Neon. Null when the
+ *  snapshot or display no longer exists. */
+export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest | null> {
+  // A document hashed by an older builder must not be rebuilt by this one:
+  // the bytes would differ under the same URL. The player keeps its cache
+  // and the next heartbeat names a version this builder owns.
+  if (doc.schema !== MANIFEST_SCHEMA) return null;
+  const [display, snap] = await Promise.all([
+    db.query.displays.findFirst({ where: eq(displays.id, doc.displayId) }),
+    db.query.playlistSnapshots.findFirst({ where: eq(playlistSnapshots.id, doc.snapshotId) }),
+  ]);
+  if (!display || !snap || snap.tenantId !== display.tenantId) return null;
+  const tenantSettings = await db.query.settings.findFirst({ where: eq(settings.tenantId, display.tenantId) });
+
+  // "Now" for schedule purposes is the instant just after the version's
+  // boundary: the eligible set is constant between two boundaries, so this
+  // yields the same slides for every request of this version.
+  const at = new Date((doc.boundary || new Date(snap.publishedAt).getTime()) + 1);
+  const orientation = doc.orientation;
+
+  type Picked = SnapshotSlide & { _effective: SlideContent };
+  const current: Picked[] = [];
+  const upcoming: Picked[] = [];
+  if (doc.active) {
+    for (const s of snap.slides) {
+      if (!s.active) continue;
+      const targets = (s.targetDisplays as string[]) ?? [];
+      if (targets.length > 0 && !targets.includes(display.id)) continue;
+      const effective = pickContent(s, orientation);
+      if (!effective) continue;
+      if (isWithinSchedule(s, at)) current.push({ ...s, _effective: effective });
+      else if (s.scheduleType === 'dated' && s.startAt && new Date(s.startAt) > at) upcoming.push({ ...s, _effective: effective });
+    }
+  }
+  // Takeover: while any eligible slide is marked priority, only priority slides play.
+  const takeover = current.filter((s) => s.priority);
+  const playing = takeover.length > 0 ? takeover : current;
+
+  const mediaIds = new Set<string>();
+  if (tenantSettings?.logoMediaId) mediaIds.add(tenantSettings.logoMediaId);
+  for (const s of [...playing, ...upcoming]) {
+    const c = s._effective as unknown as Record<string, unknown>;
+    for (const k of MEDIA_KEYS) if (typeof c[k] === 'string') mediaIds.add(c[k] as string);
+  }
+  const mediaRows = mediaIds.size ? await db.query.media.findMany({ where: inArray(media.id, [...mediaIds]) }) : [];
+  const mediaMap = new Map(mediaRows.map((m) => [m.id, m.blobUrl]));
+  const logoUrl = tenantSettings?.logoMediaId ? (mediaMap.get(tenantSettings.logoMediaId) ?? null) : null;
+
+  const urls = new Set<string>();
+  const toEligible = (s: Picked): EligibleSlide => {
+    const c = s._effective as unknown as Record<string, unknown>;
+    const resolved: Record<string, string> = {};
+    if (s.templateType === 'parish_identity') {
+      const slideLogoId = typeof c.logoMediaId === 'string' ? c.logoMediaId : null;
+      const url = mediaMap.get(slideLogoId ?? tenantSettings?.logoMediaId ?? '');
+      if (url) resolved.logoUrl = url;
+    }
+    for (const k of MEDIA_KEYS) {
+      if (k === 'logoMediaId') continue;
+      if (typeof c[k] === 'string') {
+        const url = mediaMap.get(c[k] as string);
+        if (url) resolved[MEDIA_OUT[k]] = url;
+      }
+    }
+    for (const u of Object.values(resolved)) urls.add(u);
+    const { content: _c, contentLandscape: _l, _effective, ...rest } = s;
+    void _c;
+    void _l;
+    return {
+      ...rest,
+      startAt: rest.startAt ? new Date(rest.startAt) : null,
+      endAt: rest.endAt ? new Date(rest.endAt) : null,
+      createdAt: new Date(rest.createdAt),
+      updatedAt: new Date(rest.updatedAt),
+      content: _effective,
+      resolvedMedia: resolved,
+    } as EligibleSlide;
+  };
+
+  // From the document, not the environment: the spec is part of the version.
+  const quiet = parseQuietHours(doc.quiet);
+  return {
+    version: versionOf(doc),
+    displayId: display.id,
+    orientation,
+    slides: playing.map(toEligible),
+    upcoming: upcoming.map(toEligible),
+    theme: {
+      navy: tenantSettings?.primaryColor || '#1F346D',
+      rust: tenantSettings?.accentColor || '#CD5334',
+      cream: tenantSettings?.creamColor || '#FAF9F7',
+      gold: tenantSettings?.goldColor || '#D4AF37',
+      fontPair: tenantSettings?.fontPair || 'classic-sans',
+      logoUrl,
+    },
+    quietHours: quiet ? { ...quiet, heartbeatSec: QUIET_HEARTBEAT_SEC } : null,
+    media: [...urls].sort().map((url) => ({ url })),
+  };
+}
+
+/** Remember the version document so a manifest can be rebuilt anywhere. */
+export async function rememberVersionDoc(doc: VersionDoc): Promise<void> {
+  await live().set(docKey(versionOf(doc)), canonicalDoc(doc), MANIFEST_TTL_SEC);
+}
+
+/** The manifest text for a version: live store first, then a rebuild from
+ *  the remembered document. Null when nothing knows this version. */
+export async function getManifestText(version: string): Promise<string | null> {
+  const hit = await live().get(manifestKey(version));
+  if (hit) return hit;
+  const docRaw = await live().get(docKey(version));
+  if (!docRaw) return null;
+  let doc: VersionDoc;
+  try {
+    doc = JSON.parse(docRaw) as VersionDoc;
+  } catch {
+    return null;
+  }
+  if (versionOf(doc) !== version) return null;
+  const built = await buildManifestFromNeon(doc);
+  if (!built) return null;
+  const text = JSON.stringify(built);
+  await live().set(manifestKey(version), text, MANIFEST_TTL_SEC);
+  return text;
+}
+
+export function isVersionString(v: string): boolean {
+  return /^[0-9a-f]{16}$/.test(v);
+}

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Radio, Check } from 'lucide-react';
+import { Radio, Check, Undo2 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
 
@@ -18,6 +18,9 @@ interface Status {
   slideCount: number;
   dirty: boolean;
   changes: Change[];
+  canRollBack?: boolean;
+  rollbackTo?: { publishedAt: string; publishedBy: string | null } | null;
+  screens?: { id: string; name: string; expected: string | null; playing: string | null; current: boolean; unknown: boolean; online: boolean }[];
 }
 
 /** Fired by SlideGrid / SlideEditor after any mutation so the bar refreshes. */
@@ -64,6 +67,22 @@ export function PublishBar() {
     };
   }, [load]);
 
+  async function rollback() {
+    if (!status?.rollbackTo) return;
+    if (!confirm(`Roll the screens back to the publish from ${when(status.rollbackTo.publishedAt)}? Your staged edits stay as they are.`)) return;
+    setPublishing(true);
+    try {
+      const res = await fetch('/api/publish/rollback', { method: 'POST' });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success('Rolled back — screens switch within a minute');
+      await load();
+    } catch {
+      toast.error("Couldn't roll back");
+    } finally {
+      setPublishing(false);
+    }
+  }
+
   async function publish() {
     setPublishing(true);
     try {
@@ -102,8 +121,8 @@ export function PublishBar() {
           <>
             <span className="font-medium text-navy">Never published.</span>{' '}
             <span className="text-navy/70">
-              The screens are showing every change the moment it is saved. Publish once to
-              switch to staged mode: edits wait until you press Publish.
+              The screens show the fallback slide until the first publish. Press Publish to
+              put the active slides on the screens; after that, edits wait until you publish again.
             </span>
           </>
         ) : dirty ? (
@@ -139,6 +158,26 @@ export function PublishBar() {
       >
         {publishing ? 'Publishing…' : 'Publish to screens'}
       </Button>
+      {status.canRollBack && status.rollbackTo && !never ? (
+        <Button variant="ghost" size="sm" onClick={rollback} disabled={publishing} title={`Back to the publish from ${when(status.rollbackTo.publishedAt)}`}>
+          <Undo2 size={14} className="mr-1" /> Roll back
+        </Button>
+      ) : null}
+      {status.screens && status.screens.length > 0 && !never ? (
+        <div className="basis-full text-xs text-navy/60" data-testid="activation">
+          {(() => {
+            const online = status.screens.filter((s) => s.online);
+            const known = online.filter((s) => !s.unknown);
+            const current = known.filter((s) => s.current);
+            if (online.length === 0) return 'No screens are online right now.';
+            if (known.length === 0) return `${online.length} online; none has reported which publish it is on yet.`;
+            const unknownNote = online.length > known.length ? ` ${online.length - known.length} not reporting a version yet.` : '';
+            if (current.length === known.length) return `All ${known.length} reporting screen${known.length === 1 ? '' : 's'} are on this publish.${unknownNote}`;
+            const waiting = known.filter((s) => !s.current).map((s) => s.name);
+            return `${current.length} of ${known.length} reporting screens are on this publish; waiting for ${waiting.join(', ')}.${unknownNote}`;
+          })()}
+        </div>
+      ) : null}
     </div>
   );
 }

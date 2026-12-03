@@ -52,18 +52,18 @@ describe('UpstashStore wire shapes', () => {
 
   it('beat is one EVAL whose result is decoded into prev, reload and gets', async () => {
     const s = store([[0, ['lastBeat', '1', 'slideId', 's1'], 1, ['"v9"', null]]]);
-    const r = await s.beat({ liveKey: 'l', reloadKey: 'r', getKeys: ['v', 'o'], now: 2, slideId: 's2', viewport: null, deviceId: null, minIntervalMs: 0, ttlSec: 86400 });
+    const r = await s.beat({ liveKey: 'l', reloadKey: 'r', getKeys: ['v', 'o'], now: 2, slideId: 's2', viewport: null, deviceId: null, activeVersion: null, minIntervalMs: 0, ttlSec: 86400 });
     expect(r).toEqual({ limited: false, prev: { lastBeat: '1', slideId: 's1' }, reload: true, gets: ['"v9"', null] });
     expect(sent).toHaveLength(1);
     const body = sent[0] as unknown[];
     const cmd = (Array.isArray(body[0]) ? body[0] : body) as unknown[];
     expect(String(cmd[0]).toUpperCase()).toBe('EVAL');
-    expect(cmd.slice(2).map(String)).toEqual(['4', 'l', 'r', 'v', 'o', '2', '0', 's2', '', '86400', '']);
+    expect(cmd.slice(2).map(String)).toEqual(['4', 'l', 'r', 'v', 'o', '2', '0', 's2', '', '86400', '', '']);
   });
 
   it('a limited beat and a first beat decode correctly', async () => {
-    expect(await store([[1, ['lastBeat', '5'], 0, []]]).beat({ liveKey: 'l', reloadKey: 'r', getKeys: [], now: 6, slideId: null, viewport: null, deviceId: null, minIntervalMs: 12_000, ttlSec: 86400 })).toMatchObject({ limited: true, reload: false });
-    expect(await store([[0, [], 0, []]]).beat({ liveKey: 'l', reloadKey: 'r', getKeys: [], now: 6, slideId: null, viewport: null, deviceId: null, minIntervalMs: 0, ttlSec: 86400 })).toMatchObject({ limited: false, prev: null });
+    expect(await store([[1, ['lastBeat', '5'], 0, []]]).beat({ liveKey: 'l', reloadKey: 'r', getKeys: [], now: 6, slideId: null, viewport: null, deviceId: null, activeVersion: null, minIntervalMs: 12_000, ttlSec: 86400 })).toMatchObject({ limited: true, reload: false });
+    expect(await store([[0, [], 0, []]]).beat({ liveKey: 'l', reloadKey: 'r', getKeys: [], now: 6, slideId: null, viewport: null, deviceId: null, activeVersion: null, minIntervalMs: 0, ttlSec: 86400 })).toMatchObject({ limited: false, prev: null });
   });
 
   it('checkin decodes first contact and the command', async () => {

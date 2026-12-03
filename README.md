@@ -125,6 +125,23 @@ differs between the admin and the screens. Takeover slides publish
 automatically when saved or toggled; the email import has a "publish right
 away" switch. Snapshot history is kept to the last 20.
 
+**Roll back.** The bar's "Roll back" button steps the screens back to the
+previous publish (the last ten are remembered, and each press consumes one);
+staged edits are untouched, so publishing again moves forward. A publish
+whose snapshot has since been pruned is skipped. The bar also says how many online
+screens are on the current publish, so you can see a publish land.
+
+**How a publish reaches a screen.** Publishing writes the snapshot, then
+moves one small *publication pointer* per parish in the live store. A
+screen's heartbeat answers with the version it should be on, a 16-character
+hash of everything that affects its playlist (snapshot, display, orientation,
+settings, and which dated slides are in their window right now). The player
+then fetches `/api/manifest/<displayId>/<version>.json`, which never changes
+for a given URL and is cached on the CDN for a year; the first request per
+version builds it from the database, every later one is served from the edge.
+Theme colours and fonts travel inside the manifest, so the display page
+itself needs no database at all.
+
 ## Loop order: pins
 
 Rotation is a weighted shuffle, except for pinned slides (`slides.pin`,
@@ -275,6 +292,14 @@ and set it only in Vercel). Device settings that must survive updates
 (rotation, and later CEC and maintenance) live in `/etc/foyer/local.env`,
 which the updater never writes. `PLAYER_KEY_SECRET` and `AGENT_KEY_SECRET`
 are optional; without them both are derived from `AUTH_SECRET`.
+
+**Manifests and the pointer.** `t:<tenant>:pub` in the live store is the
+only thing that says which snapshot the screens are on; if it is ever lost
+it is rebuilt from the newest snapshot on the next request, and the hourly
+cron checks it against Neon. `/api/manifest/...` responses are immutable by
+construction: a change to anything they depend on changes the URL. If a
+manifest looks wrong, publish again (new snapshot, new version); never try
+to edit one in place.
 
 **Quiet hours.** Between `QUIET_HOURS` (default `23-6`, Eastern) players
 heartbeat every ten minutes instead of every minute and the outage cron

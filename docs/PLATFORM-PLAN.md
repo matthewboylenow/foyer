@@ -161,10 +161,10 @@ Keys (all prefixed by tenant):
 | `dev:<deviceId>:hourly` | list (24 entries) | 25 h | hourly summary of vitals and beat counts |
 | `dev:<deviceId>:cmd` | list | items carry `expiresAt` | command ids in order |
 | `cmd:<cmdId>` | hash | 24 h after terminal state | type, args, by, issuedAt, expiresAt, state, deliveredAt, receivedAt, finishedAt, result, attempt |
-| `t:<tenantId>:pointer` | string | none | `{version, publishedAt, by}` |
-| `t:<tenantId>:pointer:history` | list (10) | none | previous pointers for rollback |
+| `t:<tenantId>:pub` | string | none (10 min sentinel before first publish) | `{snapshotId, publishedAt, publishedBy, reason, settingsUpdatedAt, boundaries[]}` |
+| `t:<tenantId>:pub:history` | list (10) | 1 year | previous pointers for rollback (consumed by rollback) |
+| `manifest:<version>`, `vdoc:<version>` | string | 30 d | built manifest and its version document; global keys, the version hashes tenant-owned ids and the builder checks snapshot.tenantId = display.tenantId |
 | `t:<tenantId>:boundaries` | zset | none | schedule boundary timestamps from the latest publish |
-| `manifest:<version>` | string (JSON) | 30 d | the built manifest |
 | `enroll:<code>` | hash | 15 min | one-time enrollment: displayId, deviceName, createdBy |
 | `rl:<route>:<id>` | counter | 60 s | rate limits |
 
@@ -464,7 +464,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-03): PR 1 merged and in production; PR 2 open.
+Status (2026-12-03): PR 1 and PR 2 merged and in production; PR 3 open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
@@ -481,10 +481,15 @@ Status (2026-12-03): PR 1 merged and in production; PR 2 open.
   state machine; signed `release.json` and verified updates.
 
 **Priority 2: cost**
-- PR 3 `manifests`: version document, immutable manifest route, atomic
-  publish, pointer history and rollback, static display shell, player on
-  pointer + manifest, old route redirect, publish-bar and status-route
-  slimming, daily rollups.
+- PR 3 `manifests`: publication pointer (one record per tenant in the
+  live store, written last by every publish), version document and
+  16-hex version hash over every input, immutable manifest route on the
+  CDN, `/api/display/<id>` redirects to it, heartbeat answers the version
+  from the pointer (no Neon), theme ships inside the manifest so the
+  display page needs no database, pointer history and one-click rollback,
+  activation line on the publish bar, hourly pointer repair in the cron.
+  Daily rollups deferred to PR 7 (nothing durable is written per beat
+  today, so there is nothing to roll up yet).
 
 **Priority 3: offline playback and recovery**
 - PR 4 `offline-player`: service worker and shell precache, last-known-
@@ -509,6 +514,15 @@ Status (2026-12-03): PR 1 merged and in production; PR 2 open.
   improvements.
 
 ## 7. Remaining architectural concerns (for your decision)
+
+0. **Pointer writes are not atomic.** `setPubRecord` is read-then-push-
+   then-set; two publishes in the same instant (a manual Publish and a
+   takeover save) can duplicate a history entry and the later SET wins.
+   Publishes are human-paced and the hourly repair fixes a pointer at a
+   pruned or foreign snapshot, so this is accepted for now. If it ever
+   matters, the fix is a Lua script on Upstash (one round trip) and a
+   best-effort note for the Neon fallback.
+
 
 1. **Player key in the kiosk URL.** It is the only place OptiSigns and
    Fire TV can hold anything. It is low privilege and per device, but a
