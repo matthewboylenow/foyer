@@ -81,9 +81,16 @@ move). Do not add billing, registration or plan logic.
 - Players heartbeat once a minute by day and every ten minutes in quiet
   hours (`QUIET_HOURS`, default 23-6 Eastern); the cron does nothing in
   quiet hours so Neon can sleep. Do not add polling to the player.
-- `computePlaylistVersion` is cached 60 s in the live store; publish
-  invalidates it. Heartbeat and agent routes read Neon at most once per
-  ten minutes per display (the cached display row).
+- The playlist version comes from the publication pointer
+  (`lib/manifest/pointer.ts`) in the live store, never from a Neon query
+  on a routine path. Heartbeat and agent routes read Neon at most once per
+  ten minutes per display (the cached display row). Publish must write the
+  pointer last (`setPubRecord`); anything that changes a manifest's
+  content must be an input to the version hash (`VersionDoc`), or the CDN
+  will keep serving the old bytes forever.
+- The display page renders without a database: theme and quiet hours
+  arrive in the manifest. Do not add a server query to
+  `app/display/**`.
 - No new background jobs without a reason written in the cron file.
 
 ## Conventions

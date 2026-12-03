@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Radio, Check } from 'lucide-react';
+import { Radio, Check, Undo2 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
 
@@ -18,6 +18,9 @@ interface Status {
   slideCount: number;
   dirty: boolean;
   changes: Change[];
+  canRollBack?: boolean;
+  rollbackTo?: { publishedAt: string; publishedBy: string | null } | null;
+  screens?: { id: string; name: string; expected: string | null; playing: string | null; current: boolean; online: boolean }[];
 }
 
 /** Fired by SlideGrid / SlideEditor after any mutation so the bar refreshes. */
@@ -63,6 +66,22 @@ export function PublishBar() {
       window.removeEventListener(SLIDES_CHANGED_EVENT, load);
     };
   }, [load]);
+
+  async function rollback() {
+    if (!status?.rollbackTo) return;
+    if (!confirm(`Roll the screens back to the publish from ${when(status.rollbackTo.publishedAt)}? Your staged edits stay as they are.`)) return;
+    setPublishing(true);
+    try {
+      const res = await fetch('/api/publish/rollback', { method: 'POST' });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success('Rolled back — screens switch within a minute');
+      await load();
+    } catch {
+      toast.error("Couldn't roll back");
+    } finally {
+      setPublishing(false);
+    }
+  }
 
   async function publish() {
     setPublishing(true);
@@ -139,6 +158,23 @@ export function PublishBar() {
       >
         {publishing ? 'Publishing…' : 'Publish to screens'}
       </Button>
+      {status.canRollBack && status.rollbackTo && !never ? (
+        <Button variant="ghost" size="sm" onClick={rollback} disabled={publishing} title={`Back to the publish from ${when(status.rollbackTo.publishedAt)}`}>
+          <Undo2 size={14} className="mr-1" /> Roll back
+        </Button>
+      ) : null}
+      {status.screens && status.screens.length > 0 && !never ? (
+        <div className="basis-full text-xs text-navy/60" data-testid="activation">
+          {(() => {
+            const online = status.screens.filter((s) => s.online);
+            const current = online.filter((s) => s.current);
+            if (online.length === 0) return 'No screens are online right now.';
+            if (current.length === online.length) return `All ${online.length} online screen${online.length === 1 ? '' : 's'} are on this publish.`;
+            const waiting = online.filter((s) => !s.current).map((s) => s.name);
+            return `${current.length} of ${online.length} online screens are on this publish; waiting for ${waiting.join(', ')}.`;
+          })()}
+        </div>
+      ) : null}
     </div>
   );
 }

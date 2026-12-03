@@ -48,6 +48,8 @@ export interface PlayerLive {
   viewport: DisplayViewport | null;
   /** Enrolled device that sent the last beat (player key), if any. */
   deviceId: string | null;
+  /** Manifest version the player reports it is playing. */
+  activeVersion: string | null;
 }
 
 function num(v: string | null | undefined): number | null {
@@ -73,18 +75,8 @@ function parseLive(h: Record<string, string> | null): PlayerLive | null {
     slideSince: since === null ? null : new Date(since),
     viewport,
     deviceId: h.deviceId || null,
+    activeVersion: h.activeVersion || null,
   };
-}
-
-/**
- * The playlist version depends on the tenant's slides and settings and on
- * the display's orientation and active flag, not on the display id, so
- * every screen with the same orientation shares one cached value and one
- * Neon query a minute per tenant. (PR 3 replaces this with a pointer that
- * needs no Neon at all.)
- */
-export function versionCacheName(display: { orientation: string; active: boolean }): string {
-  return `version:${display.orientation}:${display.active ? 'on' : 'off'}`;
 }
 
 export interface HeartbeatResult {
@@ -92,8 +84,8 @@ export interface HeartbeatResult {
   /** State before this beat; null on the first beat the store has seen. */
   prev: PlayerLive | null;
   reload: boolean;
-  /** Cached playlist version, if the cache held one. */
-  cachedVersion: string | null;
+  /** The tenant's publication pointer, raw, read in the same round trip. */
+  pubRaw: string | null;
   /** When an outage is open for this display (mirrors displays.offline_since). */
   offlineSince: Date | null;
 }
@@ -110,36 +102,28 @@ export const MIN_BEAT_INTERVAL_MS = 12_000;
  */
 export async function heartbeat(
   scope: Scope,
-  beat: { slideId: string | null; viewport: DisplayViewport | null; deviceId?: string | null },
-  display: { orientation: string; active: boolean },
+  beat: { slideId: string | null; viewport: DisplayViewport | null; deviceId?: string | null; activeVersion?: string | null },
   now = new Date(),
 ): Promise<HeartbeatResult> {
   const r = await live().beat({
     liveKey: k.live(scope),
     reloadKey: k.reload(scope),
-    getKeys: [k.cache(scope.tenantId, versionCacheName(display)), k.offline(scope)],
+    getKeys: [`t:${scope.tenantId}:pub`, k.offline(scope)],
     now: now.getTime(),
     slideId: beat.slideId,
     viewport: beat.viewport ? JSON.stringify(beat.viewport) : null,
     deviceId: beat.deviceId ?? null,
+    activeVersion: beat.activeVersion ?? null,
     minIntervalMs: MIN_BEAT_INTERVAL_MS,
     ttlSec: DAY,
   });
-  const [versionJson, offline] = r.gets;
-  let cachedVersion: string | null = null;
-  if (versionJson) {
-    try {
-      cachedVersion = JSON.parse(versionJson) as string | null;
-    } catch {
-      cachedVersion = null;
-    }
-  }
+  const [pubRaw, offline] = r.gets;
   const offlineMs = num(offline);
   return {
     limited: r.limited,
     prev: parseLive(r.prev),
     reload: r.reload,
-    cachedVersion,
+    pubRaw,
     offlineSince: offlineMs === null ? null : new Date(offlineMs),
   };
 }

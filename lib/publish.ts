@@ -2,16 +2,19 @@ import { and, desc, eq, lt, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { playlistSnapshots, slides } from '@/lib/db/schema';
 import type { PlaylistSnapshot, Slide, SnapshotSlide } from '@/lib/db/schema';
-import { invalidateVersionCache } from '@/lib/fleet';
+import { buildPubRecord, setPubRecord } from '@/lib/manifest/pointer';
 
 /**
  * "Publish to screens."
  *
  * Edits in the admin are staged. Publishing copies every active slide into
- * a snapshot row; the player serves the latest snapshot (see
- * lib/db/queries.ts getEligibleSlides), filtering by schedule dates at serve
- * time so dated slides still fall off on their own. Before the first
- * publish there is no snapshot and the player serves the live rows.
+ * a snapshot row and then moves the tenant's publication pointer (live
+ * store) to it; players derive their manifest version from the pointer
+ * (lib/manifest/pointer.ts) and fetch the immutable manifest built from
+ * the snapshot (lib/manifest/build.ts). Dated slides still enter and
+ * leave on their own: their start and end times are boundaries in the
+ * pointer. Before the first publish there is no pointer and players show
+ * the fallback slide.
  */
 
 export type PublishReason = 'manual' | 'takeover' | 'import' | 'editor' | 'ingest' | 'mcp';
@@ -106,7 +109,10 @@ export async function publishPlaylist(
       .where(and(eq(playlistSnapshots.tenantId, tenantId), lt(playlistSnapshots.publishedAt, oldest)));
   }
 
-  await invalidateVersionCache(tenantId);
+  // The pointer is written last: a crash before this line leaves the old
+  // publish live and the new snapshot harmlessly on disk.
+  const record = await buildPubRecord(tenantId, created.id);
+  if (record) await setPubRecord(tenantId, record);
   return created;
 }
 

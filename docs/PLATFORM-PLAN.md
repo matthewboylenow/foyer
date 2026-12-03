@@ -464,7 +464,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-03): PR 1 merged and in production; PR 2 open.
+Status (2026-12-03): PR 1 and PR 2 merged and in production; PR 3 open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
@@ -481,10 +481,15 @@ Status (2026-12-03): PR 1 merged and in production; PR 2 open.
   state machine; signed `release.json` and verified updates.
 
 **Priority 2: cost**
-- PR 3 `manifests`: version document, immutable manifest route, atomic
-  publish, pointer history and rollback, static display shell, player on
-  pointer + manifest, old route redirect, publish-bar and status-route
-  slimming, daily rollups.
+- PR 3 `manifests`: publication pointer (one record per tenant in the
+  live store, written last by every publish), version document and
+  16-hex version hash over every input, immutable manifest route on the
+  CDN, `/api/display/<id>` redirects to it, heartbeat answers the version
+  from the pointer (no Neon), theme ships inside the manifest so the
+  display page needs no database, pointer history and one-click rollback,
+  activation line on the publish bar, hourly pointer repair in the cron.
+  Daily rollups deferred to PR 7 (nothing durable is written per beat
+  today, so there is nothing to roll up yet).
 
 **Priority 3: offline playback and recovery**
 - PR 4 `offline-player`: service worker and shell precache, last-known-

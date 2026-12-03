@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { MemoryStore } from '../store';
 import { setLiveStore } from '../index';
-import { cached, getPlayerLive, requestReload, setOfflineFlag } from '../state';
+import { getPlayerLive, requestReload, setOfflineFlag } from '../state';
+import { setPubRecord, versionDocFor, versionOf } from '@/lib/manifest/pointer';
 
 const displayRow = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -14,6 +15,8 @@ const displayRow = {
 };
 const neonCalls: string[] = [];
 const legacy = { reloadRequestedAt: null as Date | null };
+const pub = { snapshotId: 'snap-1', publishedAt: '2026-12-01T00:00:00.000Z', publishedBy: 'matt', reason: 'manual', settingsUpdatedAt: 'x', boundaries: [] };
+const expectedVersion = versionOf(versionDocFor({ id: '11111111-1111-4111-8111-111111111111', orientation: 'portrait', active: true }, pub, new Date()));
 
 vi.mock('@/lib/db/client', () => ({
   db: {
@@ -25,10 +28,8 @@ vi.mock('@/lib/db/client', () => ({
         },
         findMany: async () => [],
       },
-    },
-    select: () => {
-      neonCalls.push('select');
-      return { from: () => ({ leftJoin: () => ({ leftJoin: () => ({ where: () => ({ groupBy: async () => [{ version: 'v1' }] }) }) }) }) };
+      playlistSnapshots: { findFirst: async () => { neonCalls.push('snapshots.findFirst'); return null; } },
+      settings: { findFirst: async () => null },
     },
     update: () => ({
       set: () => ({
@@ -61,6 +62,7 @@ function post(body: unknown) {
 describe('heartbeat route on the live store', () => {
   beforeEach(async () => {
     setLiveStore(new MemoryStore());
+    await setPubRecord('tenant-a', pub);
     neonCalls.length = 0;
     legacy.reloadRequestedAt = null;
     vi.mocked(resolveOutage).mockClear();
@@ -70,14 +72,15 @@ describe('heartbeat route on the live store', () => {
     await invalidateDisplayCache(displayRow.id);
   });
 
-  it('records the beat, answers with the version, and reads Neon only for the cached display row, the version, and the one-time legacy hand-over', async () => {
-    const res = await post({ slideId: 's1', viewport: { w: 540, h: 960, dpr: 2 } });
+  it('records the beat, answers with the pointer version, and reads Neon only for the cached display row and the one-time legacy hand-over', async () => {
+    const res = await post({ slideId: 's1', viewport: { w: 540, h: 960, dpr: 2 }, version: 'deadbeefdeadbeef' });
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, version: 'v1', reload: false });
+    expect(await res.json()).toMatchObject({ ok: true, version: expectedVersion, reload: false });
+    expect((await getPlayerLive({ tenantId: 'tenant-a', id: displayRow.id }))?.activeVersion).toBe('deadbeefdeadbeef');
     const live = await getPlayerLive({ tenantId: 'tenant-a', id: displayRow.id });
     expect(live?.slideId).toBe('s1');
     expect(live?.viewport).toEqual({ w: 540, h: 960, dpr: 2 });
-    expect(neonCalls.sort()).toEqual(['displays.findFirst', 'select', 'update']);
+    expect(neonCalls.sort()).toEqual(['displays.findFirst', 'update']);
 
     // Second beat a minute later: zero Neon (display row and version both cached, hand-over done).
     const before = neonCalls.length;
@@ -120,11 +123,11 @@ describe('heartbeat route on the live store', () => {
     expect(resolveOutage).toHaveBeenCalledTimes(1);
   });
 
-  it('uses the cached version without a Neon query when the cache holds one', async () => {
-    await cached('tenant-a', 'version:portrait:on', 60, async () => 'v-cached');
+  it('answers version null before the first publish without touching Neon more than once', async () => {
+    setLiveStore(new MemoryStore());
     const res = await post({ slideId: 's1' });
-    expect((await res.json()).version).toBe('v-cached');
-    expect(neonCalls).not.toContain('select');
+    expect((await res.json()).version).toBeNull();
+    expect(neonCalls.filter((c) => c === 'snapshots.findFirst')).toHaveLength(1);
   });
 
   it('rejects junk viewports without failing the beat', async () => {

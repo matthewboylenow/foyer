@@ -6,6 +6,8 @@ import { SlideFrame } from './SlideFrame';
 import { SlideErrorBoundary } from './SlideErrorBoundary';
 import { BgVideoStack } from './BgVideoStack';
 import { FitCanvas } from './FitCanvas';
+import { ManifestTheme } from './ManifestTheme';
+import type { ManifestTheme as Theme } from '@/lib/manifest/build';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
@@ -41,13 +43,14 @@ type ApiResponse = {
   /** From the server: when to beat slowly (overnight). */
   quietHours?: { from: number; to: number; tz: string; heartbeatSec: number } | null;
   slides: PlayerSlide[];
-  /** Playlist fingerprint from the server (see lib/fleet.ts). */
+  /** Manifest version (lib/manifest/pointer.ts). */
   version?: string | null;
+  /** Tenant theme shipped with the manifest (lib/manifest/build.ts). */
+  theme?: Theme | null;
 };
 
-// Bumped from v0 (slides[]) to v1 ({ orientation, slides }) — old cache entries
-// from before v1.9 won't deserialize correctly, so the new key invalidates them.
-const CACHE_KEY_PREFIX = 'lastFetch.v1';
+// v2: the manifest shape ({ orientation, slides, version, theme, quietHours }).
+const CACHE_KEY_PREFIX = 'lastFetch.v2';
 // The heartbeat (every HEARTBEAT_MS) carries the server's playlist version,
 // so we only fetch the playlist when it changes. The poll below is a
 // safety net for the case where heartbeats fail but GETs succeed; with
@@ -126,6 +129,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   const versionRef = useRef<string | null>(null);
   const quietRef = useRef<ApiResponse['quietHours']>(null);
   const lastBeatRef = useRef(0);
+  const [theme, setTheme] = useState<Theme | null>(null);
   // Mirror of `slides` for callbacks that shouldn't re-subscribe on change.
   const slidesRef = useRef<PlayerSlide[]>([]);
   slidesRef.current = slides;
@@ -186,6 +190,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
             saveToCache(displayId, data);
             versionRef.current = data.version ?? null;
             quietRef.current = data.quietHours ?? null;
+            setTheme(data.theme ?? null);
             setOrientation(data.orientation);
             setSlides(data.slides);
             setPool(buildShuffledPool(data.slides));
@@ -200,6 +205,8 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       const cached = loadFromCache(displayId);
       if (cached?.slides && cached.slides.length > 0) {
         versionRef.current = cached.version ?? null;
+        quietRef.current = cached.quietHours ?? null;
+        setTheme(cached.theme ?? null);
         setOrientation(cached.orientation);
         setSlides(cached.slides);
         setPool(buildShuffledPool(cached.slides));
@@ -226,6 +233,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       if (!data?.slides) return;
       versionRef.current = data.version ?? null;
       quietRef.current = data.quietHours ?? null;
+      setTheme((prev) => (JSON.stringify(prev) === JSON.stringify(data.theme ?? null) ? prev : (data.theme ?? null)));
       // Orientation can change live if the admin flips a display; update
       // immediately so subsequent renders use the new aspect / templates.
       setOrientation((prev) => (data.orientation !== prev ? data.orientation : prev));
@@ -348,6 +356,9 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
           body: JSON.stringify({
             slideId: currentSlideIdRef.current,
             viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+            // What we are playing; the dashboard shows which screens have
+            // picked up a publish.
+            version: versionRef.current,
           }),
           cache: 'no-store',
           keepalive: true,
@@ -461,6 +472,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   // ratio differs from the canvas.
   return (
     <div className="relative w-full h-full bg-navy-900">
+      <ManifestTheme theme={theme} />
       <FitCanvas orientation={orientation}>
         <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} />
         <SlideFrame

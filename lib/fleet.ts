@@ -1,6 +1,6 @@
 import { and, count, desc, eq, gte, isNull, lt, lte, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { displays, displayEvents, errors, playlistSnapshots, settings, slides, tenants } from '@/lib/db/schema';
+import { displays, displayEvents, errors, settings, tenants } from '@/lib/db/schema';
 import type { AgentCommand, Display, DisplayEvent, Settings } from '@/lib/db/schema';
 import {
   formatDuration,
@@ -20,9 +20,9 @@ import {
   requestReload,
   setOfflineFlag,
   uncache,
-  versionCacheName,
 } from '@/lib/live/state';
 import { WRITE_BUDGET_MS } from '@/lib/live/neon-kv';
+import { buildPubRecord, getPubRecord, setPubRecord } from '@/lib/manifest/pointer';
 
 /**
  * Server-side fleet helpers: playlist versioning, outage bookkeeping,
@@ -48,32 +48,6 @@ import { WRITE_BUDGET_MS } from '@/lib/live/neon-kv';
  * part of the hash — a slide edit still bumps `updated_at`, so the only
  * cost is an occasional refetch that yields an identical playlist.
  */
-/**
- * The version is cached in the live store for VERSION_CACHE_SEC per
- * tenant and orientation, so every heartbeat in that window shares one
- * Neon query instead of running its own. Publishing drops it. This is the
- * one routine Neon query left (about one a minute per tenant by day), and
- * it keeps Neon's compute awake; the versioned-manifest work in PR 3
- * replaces it with a pointer that needs no Neon at all.
- */
-const VERSION_CACHE_SEC = 60;
-
-export async function invalidateVersionCache(tenantId: string): Promise<void> {
-  await Promise.all(
-    (['portrait', 'landscape'] as const).flatMap((orientation) =>
-      [true, false].map((active) => uncache(tenantId, versionCacheName({ orientation, active }))),
-    ),
-  );
-}
-
-/** `preRead`: the cache value if the caller already fetched it in an
- *  earlier round trip (the heartbeat does), so a hit costs nothing. */
-export async function computePlaylistVersion(displayId: string, preRead?: string | null): Promise<string | null> {
-  const display = await getDisplayCached(displayId);
-  if (!display) return null;
-  return cached(display.tenantId, versionCacheName(display), VERSION_CACHE_SEC, () => computePlaylistVersionUncached(displayId), preRead);
-}
-
 // ─── Display row cache ───────────────────────────────────────────────────────
 
 /** Columns the public player and agent routes need from the display row. */
@@ -116,60 +90,6 @@ export async function getDisplayCached(displayId: string): Promise<DisplayCore |
 export async function invalidateDisplayCache(displayId: string): Promise<void> {
   memoryDisplays.delete(displayId);
   await uncache('global', `display:${displayId}`);
-}
-
-async function computePlaylistVersionUncached(displayId: string): Promise<string | null> {
-  const now = new Date();
-  // Snapshot term: the latest snapshot's id plus which of its slides are
-  // inside their dates right now (so an expiry still bumps the version).
-  // Empty when the tenant has never published, in which case the live
-  // string_agg below carries the version instead.
-  const snapshotTerm = sql<string>`coalesce((
-    SELECT ps.id::text || '#' || coalesce((
-      SELECT string_agg(e->>'id', ',' ORDER BY e->>'id')
-      FROM jsonb_array_elements(ps.slides) e
-      WHERE (e->>'active')::boolean
-        AND (
-          (e->>'scheduleType') <> 'dated'
-          OR (
-            ((e->>'startAt') IS NULL OR (e->>'startAt')::timestamptz <= now())
-            AND ((e->>'endAt') IS NULL OR (e->>'endAt')::timestamptz >= now())
-          )
-        )
-    ), '')
-    FROM ${playlistSnapshots} ps
-    WHERE ps.tenant_id = ${displays.tenantId}
-    ORDER BY ps.published_at DESC
-    LIMIT 1
-  ), 'live:' || coalesce(string_agg(${slides.id}::text || ':' || ${slides.updatedAt}::text, ',' ORDER BY ${slides.id}), ''))`;
-  const [row] = await db
-    .select({
-      version: sql<string>`md5(
-        ${snapshotTerm}
-        || '|' || ${displays.orientation} || '|' || ${displays.active}::text
-        || '|' || coalesce(${settings.updatedAt}::text, '')
-      )`,
-    })
-    .from(displays)
-    .leftJoin(settings, eq(settings.tenantId, displays.tenantId))
-    .leftJoin(
-      slides,
-      and(
-        eq(slides.tenantId, displays.tenantId),
-        eq(slides.active, true),
-        or(
-          eq(slides.scheduleType, 'evergreen'),
-          and(
-            eq(slides.scheduleType, 'dated'),
-            or(isNull(slides.startAt), lte(slides.startAt, now)),
-            or(isNull(slides.endAt), gte(slides.endAt, now)),
-          ),
-        ),
-      ),
-    )
-    .where(eq(displays.id, displayId))
-    .groupBy(displays.id, displays.tenantId, displays.orientation, displays.active, settings.updatedAt);
-  return row?.version ?? null;
 }
 
 // ─── Outage bookkeeping ──────────────────────────────────────────────────────
@@ -501,6 +421,7 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
   let newOutages = 0;
   let alerted = 0;
   const housekeeping = await dailyHousekeeping(now);
+  await hourlyPointerCheck(now).catch((err) => console.error('[fleet] pointer check failed', err));
   const errorAlerts = await alertOnPlayerErrors(all, now).catch((err) => {
     console.error('[fleet] error alerts failed', err);
     return 0;
@@ -574,6 +495,28 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
  * key-value table. Guarded by a live-store key so the other 200 runs a day
  * do nothing.
  */
+/**
+ * Once an hour: make sure every tenant's publication pointer names its
+ * latest snapshot (a publish that crashed between the snapshot and the
+ * pointer, or a lost store, is repaired here). One small Neon read per
+ * tenant per hour.
+ */
+export async function hourlyPointerCheck(now = new Date()): Promise<number> {
+  const hour = now.toISOString().slice(0, 13);
+  const claimed = await live().incr(`global:pointercheck:${hour}`, 2 * 3600);
+  if (claimed !== 1) return 0;
+  let repaired = 0;
+  const tenantRows = await db.query.tenants.findMany({ columns: { id: true } });
+  for (const t of tenantRows) {
+    const [current, latest] = await Promise.all([getPubRecord(t.id), buildPubRecord(t.id)]);
+    if (latest && (!current || current.snapshotId !== latest.snapshotId) && (!current || new Date(latest.publishedAt) > new Date(current.publishedAt))) {
+      await setPubRecord(t.id, latest);
+      repaired++;
+    }
+  }
+  return repaired;
+}
+
 export async function dailyHousekeeping(now = new Date()): Promise<boolean> {
   const day = now.toISOString().slice(0, 10);
   const claimed = await live().incr(`global:housekeeping:${day}`, 2 * 24 * 3600);

@@ -37,8 +37,8 @@ function str(v: unknown): string | null {
 /**
  * One command per heartbeat. KEYS: live hash, reload key, then any keys to
  * GET. ARGV: now, min interval ms, slideId ('' = none), viewport json ('' =
- * keep), ttl seconds, deviceId ('' = none). Returns [limited, prevPairs,
- * reload, gets].
+ * keep), ttl seconds, deviceId ('' = none), activeVersion ('' = keep).
+ * Returns [limited, prevPairs, reload, gets].
  */
 const BEAT_SCRIPT = `
 local prev = redis.call('HGETALL', KEYS[1])
@@ -61,6 +61,7 @@ if (ARGV[3] ~= '' and ARGV[3] ~= prevSlide) or not prevSince then
 end
 if ARGV[4] ~= '' then fields[#fields+1] = 'viewport'; fields[#fields+1] = ARGV[4] end
 if ARGV[6] and ARGV[6] ~= '' then fields[#fields+1] = 'deviceId'; fields[#fields+1] = ARGV[6] end
+if ARGV[7] and ARGV[7] ~= '' then fields[#fields+1] = 'activeVersion'; fields[#fields+1] = ARGV[7] end
 redis.call('HSET', KEYS[1], unpack(fields))
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]))
 local reload = redis.call('GETDEL', KEYS[2])
@@ -157,7 +158,7 @@ export class UpstashStore implements LiveStore {
     const r = (await this.redis.eval(
       BEAT_SCRIPT,
       [req.liveKey, req.reloadKey, ...req.getKeys],
-      [String(req.now), String(req.minIntervalMs), req.slideId ?? '', req.viewport ?? '', String(req.ttlSec), req.deviceId ?? ''],
+      [String(req.now), String(req.minIntervalMs), req.slideId ?? '', req.viewport ?? '', String(req.ttlSec), req.deviceId ?? '', req.activeVersion ?? ''],
     )) as unknown[];
     const [limited, prev, reload, gets] = r;
     return {

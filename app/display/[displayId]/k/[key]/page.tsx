@@ -1,6 +1,6 @@
 import { Player } from '@/components/player/Player';
 import { PlayerBoundary } from '@/components/player/PlayerBoundary';
-import { TenantTheme } from '@/components/TenantTheme';
+import { StaticTheme } from '@/components/player/StaticTheme';
 import { CleanUrl } from '@/components/player/CleanUrl';
 
 export const dynamic = 'force-dynamic';
@@ -20,11 +20,11 @@ export default async function KeyedDisplayPage({
 }) {
   const { displayId, key } = await params;
   return (
-    <TenantTheme>
+    <StaticTheme>
       <CleanUrl to={`/display/${displayId}`} />
       <PlayerBoundary displayId={displayId}>
         <Player displayId={displayId} playerKey={key} />
       </PlayerBoundary>
-    </TenantTheme>
+    </StaticTheme>
   );
 }
