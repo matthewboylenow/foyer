@@ -38,7 +38,10 @@ jobs:
       - run: pnpm type-check
       - run: pnpm lint
       - run: pnpm test
-      - run: pnpm build
+      # next/font downloads Google Fonts at build time; one transient fetch
+      # failure on the runner must not block a release. A second attempt
+      # is a fresh download, nothing else changes.
+      - run: pnpm build || (echo "build failed once; retrying" && pnpm build)
       - run: npx playwright install --with-deps chrome
       - run: pnpm smoke
       - name: Upload smoke server log on failure

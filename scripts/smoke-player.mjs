@@ -68,6 +68,9 @@ const playlist = {
     slide('contain', 'parish_identity', {
       templateType: 'parish_identity', headline: 'Contain', subline: '', bgVideoFit: 'contain', bgVideoMediaId: 'v',
     }, { resolvedMedia: { bgVideoUrl: '/media/hero-2026-landscape.mp4' } }),
+    slide('badimage', 'general', {
+      templateType: 'general', headline: 'Broken picture', meta: 'This slide must be skipped', body: '<p>Its background image does not exist.</p>', textMode: 'dark', bgImageMediaId: 'x',
+    }, { resolvedMedia: { bgImageUrl: '/media/does-not-exist.jpg' } }),
     slide('intentions', 'mass_schedule', {
       templateType: 'mass_schedule', weekendLabel: 'Weekend of November 21 / 22',
       weekendRows: [{ timeLabel: '5:00PM', intention: 'A' }], weekdayRows: [{ timeLabel: 'Nov 23', intention: 'B' }],
@@ -92,9 +95,17 @@ const page = await browser.newPage({ viewport: { width: Number(vw), height: Numb
 const problems = [];
 let heartbeats = 0;
 page.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
+let offlinePhase = false;
 page.on('console', (m) => {
-  if (m.type() === 'error' && !/favicon/i.test(m.text())) problems.push(`console.error: ${m.text().slice(0, 200)}`);
+  if (m.type() !== 'error') return;
+  const where = m.location()?.url ?? '';
+  // Expected: the deliberately missing image (and its optimizer URL), and
+  // network failures while we test the offline reload.
+  if (/favicon|does-not-exist/i.test(m.text() + ' ' + where)) return;
+  if (offlinePhase && /ERR_INTERNET_DISCONNECTED|Failed to fetch|net::/i.test(m.text())) return;
+  problems.push(`console.error: ${m.text().slice(0, 200)} (${where.slice(0, 120)})`);
 });
+let mediaBanReports = 0;
 await page.route(`**/api/display/${DISPLAY_ID}/heartbeat`, (route) => {
   heartbeats++;
   route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, version: 'smoke-v1', reload: false }) });
@@ -104,7 +115,9 @@ await page.route((u) => u.pathname === `/api/display/${DISPLAY_ID}`, (route) =>
 );
 await page.route('**/api/errors', async (route) => {
   const body = route.request().postData() ?? '';
-  problems.push(`player reported an error: ${body.slice(0, 300)}`);
+  // The one report we expect: the slide with the missing image was skipped.
+  if (/Slide media failed to load/.test(body) && /does-not-exist/.test(body)) mediaBanReports++;
+  else problems.push(`player reported an error: ${body.slice(0, 300)}`);
   route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
 });
 
@@ -135,7 +148,9 @@ try {
 const seen = new Set();
 const geometry = new Set();
 const t0 = Date.now();
-while (Date.now() - t0 < WATCH_MS) {
+// The missing-image slide is shuffled with the others; keep watching (up to
+// a minute) until it has had its turn and been reported.
+while (Date.now() - t0 < WATCH_MS || (mediaBanReports < 1 && Date.now() - t0 < 60_000)) {
   await page.waitForTimeout(1000);
   const text = await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').trim().slice(0, 60));
   if (text) seen.add(text);
@@ -155,6 +170,73 @@ const videoOk = await page.evaluate(() => {
 if (!videoOk) problems.push('no <video> element mounted for the background loop');
 else if (videoOk.error) problems.push(`background video failed: ${videoOk.error}`);
 else if (videoOk.readyState < 2) problems.push(`background video never loaded (readyState ${videoOk.readyState}; is this browser able to decode H.264?)`);
+if (mediaBanReports < 1) problems.push('the slide with the missing background image was never reported and skipped (within 60 s)');
+if (mediaBanReports > 2) problems.push(`the missing image was reported ${mediaBanReports} times (expected once per session)`);
+
+// Offline: the service worker must serve the page, its chunks and the
+// video with nothing on the other end. Playwright's setOffline() does not
+// reach a worker's own fetches, so the server itself is paused (SIGSTOP)
+// and the navigation must complete with zero bytes transferred.
+{
+  const swState = await page.evaluate(async () => {
+    if (!('serviceWorker' in navigator)) return 'unsupported';
+    const reg = await Promise.race([navigator.serviceWorker.ready, new Promise((r) => setTimeout(() => r(null), 15_000))]);
+    return reg ? (navigator.serviceWorker.controller ? 'controlling' : 'registered') : 'none';
+  });
+  if (swState === 'none' || swState === 'unsupported') problems.push(`service worker not registered (${swState})`);
+  // A second, controlled load: the worker caches this page and its chunks.
+  await page.goto(`${BASE_URL}/display/${DISPLAY_ID}`, { waitUntil: 'load', timeout: 60_000 });
+  await page.waitForSelector('[data-canvas]', { timeout: 20_000 }).catch(() => {});
+  await page.waitForFunction(async (id) => {
+    const names = await caches.keys();
+    for (const n of names.filter((x) => x.startsWith('foyer-shell-'))) {
+      const keys = await (await caches.open(n)).keys();
+      if (keys.some((k) => new URL(k.url).pathname === `/display/${id}`) && keys.some((k) => k.url.includes('/_next/static/'))) return true;
+    }
+    return false;
+  }, DISPLAY_ID, { timeout: 20_000 }).catch(() => problems.push('the worker did not cache the display page and its chunks after a controlled load'));
+  const mediaCached = await page.waitForFunction(async () => {
+    const c = await caches.open('foyer-media');
+    return (await c.keys()).some((k) => k.url.endsWith('.mp4'));
+  }, null, { timeout: 30_000 }).then(() => true).catch(() => false);
+  if (!mediaCached) problems.push('the background video was not precached into foyer-media');
+
+  const pid = Number(process.env.SMOKE_SERVER_PID || 0);
+  if (!pid) problems.push('SMOKE_SERVER_PID not set: cannot test offline start (run via scripts/smoke.sh)');
+  else {
+    // The playlist must come from the player's own cache, so its mock goes;
+    // the heartbeat mock stays (the real route needs the database, which the
+    // smoke server does not have).
+    const playlistRoute = (u) => u.pathname === `/api/display/${DISPLAY_ID}`;
+    await page.unroute(playlistRoute);
+    offlinePhase = true;
+    process.kill(pid, 'SIGSTOP');
+    try {
+      await page.reload({ waitUntil: 'load', timeout: 45_000 });
+      if (/^chrome-error:/.test(page.url())) problems.push(`offline reload showed a browser error page (${page.url()})`);
+      const nav = await page.evaluate(() => {
+        const e = performance.getEntriesByType('navigation')[0];
+        return e ? { transferSize: e.transferSize, workerStart: e.workerStart } : null;
+      });
+      if (!nav || nav.transferSize !== 0) problems.push(`offline reload transferred ${nav?.transferSize ?? '?'} bytes: the page did not come from the service worker`);
+      const canvas = await page.waitForSelector('[data-canvas]', { timeout: 20_000 }).catch(() => null);
+      if (!canvas) problems.push('offline reload did not bring the cached playlist back (no [data-canvas])');
+      const text = await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').trim().slice(0, 80));
+      if (/Application error|This site can.t be reached|ERR_/i.test(text)) problems.push(`offline reload showed an error page: ${text}`);
+      const videoReady = await page.waitForFunction(() => { const v = document.querySelector('video'); return !!v && v.readyState >= 2; }, null, { timeout: 20_000 }).then(() => true).catch(() => false);
+      if (!videoReady) problems.push('offline reload: background video did not play from the cache within 20 s');
+    } catch (e) {
+      problems.push(`offline reload failed: ${e.message.split('\n')[0]}`);
+    } finally {
+      process.kill(pid, 'SIGCONT');
+      await page.route(playlistRoute, (route) =>
+        route.fulfill({ status: 200, contentType: 'application/json', headers: { ETag: '"smoke-v1"' }, body: JSON.stringify(playlist) }),
+      );
+      await page.waitForTimeout(500);
+      offlinePhase = false;
+    }
+  }
+}
 
 // One off-aspect viewport too (a portrait playlist on a landscape panel),
 // so the centring and letterboxing arithmetic is exercised, not just the

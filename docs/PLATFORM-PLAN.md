@@ -464,7 +464,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-03): PR 1 and PR 2 merged and in production; PR 3 open.
+Status (2026-12-03): PR 1, PR 2 and PR 3 merged and in production; PR 4 open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
@@ -492,9 +492,18 @@ Status (2026-12-03): PR 1 and PR 2 merged and in production; PR 3 open.
   today, so there is nothing to roll up yet).
 
 **Priority 3: offline playback and recovery**
-- PR 4 `offline-player`: service worker and shell precache, last-known-
-  good swap, media failure banning, error routes, cursor CSS, in-page
-  watchdog v2, kiosk launcher starts without the network.
+- PR 4 `offline-player`: service worker (`/sw.js` per deploy: display
+  shell, static files, manifests, media with range answers, fonts) and
+  `/display/offline` fallback; last-known-good swap gated on cached media
+  with a 90 s deadline, one report and a 10 min retry; image failures ban
+  the slide for the session; `error.tsx` on the display route; scoped
+  `cursor: none`; watchdog v2 (single-slide content exempt, first miss
+  forces the advance, second reloads; video stall check reloads the
+  element then the page); PlayerBoundary drops worker and caches after
+  three crashes in ten minutes and shows the tenant logo, not a parish
+  name; kiosk launcher starts after 20 s offline once a worker exists
+  (agent 2.1.0); smoke test gains the missing-image and offline-reload
+  scenarios.
 - PR 5 `pi-media-store`: media sha256/bytes in the manifest, agent
   download/verify/cleanup/free-space, local media server, readiness
   reporting, screenshot watchdog.

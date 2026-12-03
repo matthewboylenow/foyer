@@ -41,12 +41,23 @@ scaled wrapper (admin thumbnails); never use `vw`/`vh` or viewport media
 queries inside a template. The TVs do not report 1080×1920: the Displays
 card shows what each one reports ("renders at 540×960 @2×").
 
+## The service worker
+
+`lib/player/sw-source.ts` is the player's service worker, served by
+`app/sw.js/route.ts` with the build id baked into the shell cache name. It
+handles only: navigations under `/display/*`, `/_next/static/*`,
+`/api/manifest/*`, media (`/media/*`, Blob, `/_next/image`) and Google
+Fonts. It must never touch `/api/display/*`, the heartbeat, `/api/errors`
+or anything under `/admin`: those are live, and the smoke test mocks them
+at the page level. Media cached by the worker is keyed by full URL, so a
+changed file must get a new name (already the rule for `public/media`).
+
 ## What the player must survive
 
 - Database down: `TenantTheme` falls back to brand defaults; the player
   runs on its cached playlist (localStorage).
 - A broken slide: `SlideErrorBoundary` bans it for the session.
-- A crash above the slide: `PlayerBoundary` shows the parish name, reports
+- A crash above the slide: `PlayerBoundary` shows the tenant's logo on navy, reports
   once and reloads with backoff. Never let the Next.js "Application error"
   page reach a TV.
 - Media: everything permanent lives in `public/media` (CDN, included

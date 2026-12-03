@@ -8,6 +8,8 @@ import { BgVideoStack } from './BgVideoStack';
 import { FitCanvas } from './FitCanvas';
 import { ManifestTheme } from './ManifestTheme';
 import type { ManifestTheme as Theme } from '@/lib/manifest/build';
+import { precacheMedia } from '@/lib/player/sw-client';
+import { mediaUrlsOf } from '@/lib/player/media';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
@@ -43,6 +45,8 @@ type ApiResponse = {
   /** From the server: when to beat slowly (overnight). */
   quietHours?: { from: number; to: number; tz: string; heartbeatSec: number } | null;
   slides: PlayerSlide[];
+  /** Every media URL the slides reference (lib/manifest/build.ts). */
+  media?: { url: string }[] | null;
   /** Manifest version (lib/manifest/pointer.ts). */
   version?: string | null;
   /** Tenant theme shipped with the manifest (lib/manifest/build.ts). */
@@ -81,6 +85,11 @@ async function fetchPlaylist(displayId: string, knownVersion: string | null, ini
 
 const HEARTBEAT_MS = 60_000;
 const POLL_INTERVAL_MS = 15 * 60_000;
+/** How long a new playlist may take to get its media cached before we give
+ *  up on it for now and keep playing the one we have. */
+const MEDIA_READY_MS = 90_000;
+/** After a playlist's media failed to cache, how long before trying it again. */
+const HOLD_RETRY_MS = 10 * 60_000;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function loadFromCache(displayId: string): ApiResponse | null {
@@ -113,8 +122,8 @@ const FALLBACK_SLIDE: PlayerSlide = {
   title: 'Fallback',
   content: {
     templateType: 'parish_identity',
-    headline: 'Saint Helen Parish',
-    subline: 'Welcome',
+    headline: 'Welcome',
+    subline: '',
   },
   scheduleType: 'evergreen',
   startAt: null,
@@ -147,22 +156,43 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   const queuedSlidesRef = useRef<PlayerSlide[] | null>(null);
   const [ready, setReady] = useState(false);
   // Slides whose templates have thrown during this session — filtered out
-  // of the pool on next rebuild so we don't loop on a broken slide.
+  // of the pool on next rebuild so we don't loop on a broken slide. A ban
+  // for a failed image expires (a flaky CDN must not hide a slide all day);
+  // a template crash bans for the session.
   const [bannedIds, setBannedIds] = useState<Set<string>>(() => new Set());
+  const banExpiryRef = useRef<Map<string, number>>(new Map());
   // Last playlist version we loaded (also sent as If-None-Match).
   const versionRef = useRef<string | null>(null);
   const quietRef = useRef<ApiResponse['quietHours']>(null);
   const lastBeatRef = useRef(0);
   const [theme, setTheme] = useState<Theme | null>(null);
+  // A playlist whose media could not be cached: held back until `until`
+  // (last-known-good keeps playing). Reported once per version.
+  const holdRef = useRef<{ version: string | null; until: number } | null>(null);
+  const refetchingRef = useRef(false);
+  const watchdogMissesRef = useRef(0);
   // Mirror of `slides` for callbacks that shouldn't re-subscribe on change.
   const slidesRef = useRef<PlayerSlide[]>([]);
   slidesRef.current = slides;
 
-  const banSlide = useCallback((id: string) => {
+  const banSlide = useCallback((id: string, ttlMs?: number) => {
+    if (ttlMs) banExpiryRef.current.set(id, Date.now() + ttlMs);
+    else banExpiryRef.current.delete(id);
     setBannedIds((prev) => {
       if (prev.has(id)) return prev;
       const next = new Set(prev);
       next.add(id);
+      return next;
+    });
+  }, []);
+  const liftExpiredBans = useCallback(() => {
+    const now = Date.now();
+    const expired = [...banExpiryRef.current].filter(([, until]) => until <= now).map(([id]) => id);
+    if (expired.length === 0) return;
+    for (const id of expired) banExpiryRef.current.delete(id);
+    setBannedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of expired) next.delete(id);
       return next;
     });
   }, []);
@@ -211,6 +241,9 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         if (data) {
           if (data.slides.length > 0) {
             saveToCache(displayId, data);
+            // Nothing to lose on a first load: show it now, cache its media
+            // in the background so a later offline reload has everything.
+            void precacheMedia(mediaUrlsOf(data), MEDIA_READY_MS);
             versionRef.current = data.version ?? null;
             quietRef.current = data.quietHours ?? null;
             setTheme(data.theme ?? null);
@@ -243,10 +276,43 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   }, [displayId]);
 
   // Fetch the playlist and queue any change for the next loop boundary.
-  const refetch = useCallback(async () => {
+  // `serverVersion` is what the heartbeat just said we should be on; a hold
+  // on an older version is bypassed when a newer publish appears, so a
+  // fixing publish is never delayed by the broken one before it.
+  const refetch = useCallback(async (serverVersion?: string | null) => {
+    if (refetchingRef.current) return;
+    refetchingRef.current = true;
     try {
+      const hold = holdRef.current;
+      if (hold && Date.now() < hold.until && (!serverVersion || serverVersion === hold.version)) return;
       const data = await fetchPlaylist(displayId, versionRef.current);
       if (!data) return;
+      // Last-known-good: a new playlist goes on screen only once every
+      // media file its *current* slides need is in the cache. Upcoming
+      // slides' media is fetched in the background and never holds a
+      // publish back. If something cannot be fetched in time, keep playing
+      // what we have, say so once, and try again later.
+      if (slidesHaveChanged(slidesRef.current, data.slides)) {
+        const current = mediaUrlsOf({ slides: data.slides });
+        const all = mediaUrlsOf(data);
+        const failed = await precacheMedia(current, MEDIA_READY_MS);
+        const upcoming = all.filter((u) => !current.includes(u));
+        if (upcoming.length > 0) void precacheMedia(upcoming, 10 * 60_000);
+        if (failed && failed.length > 0) {
+          const v = data.version ?? null;
+          if (!hold || hold.version !== v) {
+            reportError({
+              source: 'player',
+              message: `Holding playlist ${v ?? '(unversioned)'}: ${failed.length} media file${failed.length === 1 ? '' : 's'} not ready`,
+              displayId,
+              context: { version: v, failed: failed.slice(0, 10) },
+            });
+          }
+          holdRef.current = { version: v, until: Date.now() + HOLD_RETRY_MS };
+          return;
+        }
+      }
+      holdRef.current = null;
       versionRef.current = data.version ?? null;
       quietRef.current = data.quietHours ?? null;
       setTheme((prev) => (JSON.stringify(prev) === JSON.stringify(data.theme ?? null) ? prev : (data.theme ?? null)));
@@ -255,10 +321,14 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       setOrientation((prev) => (data.orientation !== prev ? data.orientation : prev));
       if (slidesHaveChanged(slidesRef.current, data.slides)) {
         queuedSlidesRef.current = data.slides;
-        saveToCache(displayId, data);
       }
+      // Theme and orientation changes count too: an offline reload must
+      // come back with what is on screen now.
+      saveToCache(displayId, data);
     } catch {
       // network blip — continue from current data
+    } finally {
+      refetchingRef.current = false;
     }
   }, [displayId]);
 
@@ -318,9 +388,13 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     }
   }, [currentIndex, pool]);
 
-  // Watchdog: reload page if slide doesn't advance in 3× its expected duration
+  // Watchdog: a slide must hand over within 3× its expected duration. The
+  // first miss forces the advance and reports; a second miss in a row
+  // reloads the page. Single-slide (static) content has nothing to
+  // advance, so the check is off there; the video stall check in
+  // BgVideoStack still runs.
   useEffect(() => {
-    if (pool.length === 0) return;
+    if (pool.length <= 1) return;
     const current = pool[currentIndex];
     if (!current) return;
     const expected =
@@ -328,18 +402,41 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       3 *
       1000;
     const watchdog = setTimeout(() => {
-      console.warn('Watchdog: slide did not advance — reloading');
+      watchdogMissesRef.current += 1;
+      const misses = watchdogMissesRef.current;
+      console.warn(`Watchdog: slide did not advance (miss ${misses})`);
       reportError({
         source: 'player',
-        message: 'Watchdog reload — slide did not advance in 3× expected duration',
+        message: misses >= 2 ? 'Watchdog reload — slides stopped advancing' : 'Watchdog — slide did not advance in 3× expected duration; forced the next slide',
         displayId,
         slideId: current.id,
-        context: { templateType: current.templateType, expectedMs: expected },
+        context: { templateType: current.templateType, expectedMs: expected, misses },
       });
-      reloadPlayer();
+      if (misses >= 2) reloadPlayer();
+      else handleSlideDoneRef.current();
     }, expected);
     return () => clearTimeout(watchdog);
   }, [currentIndex, pool, displayId]);
+
+  const handleSlideDoneRef = useRef<() => void>(() => {});
+
+  const onVideoStuck = useCallback(
+    (url: string) => {
+      reportError({ source: 'player', message: 'Watchdog reload — background video stopped playing', displayId, context: { url } });
+      reloadPlayer();
+    },
+    [displayId],
+  );
+
+  const onResourceError = useCallback(
+    (url: string, slideId: string | null) => {
+      const id = slideId ?? currentSlideIdRef.current;
+      if (!id || id === FALLBACK_SLIDE.id) return;
+      reportError({ source: 'player', message: 'Slide media failed to load; slide skipped for 30 minutes', displayId, slideId: id, context: { url } });
+      banSlide(id, 30 * 60_000);
+    },
+    [displayId, banSlide],
+  );
 
   // Nightly reload at 3 AM Eastern
   useEffect(() => {
@@ -386,7 +483,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
           return;
         }
         if (data.version && data.version !== versionRef.current) {
-          void refetch();
+          void refetch(data.version);
         }
       } catch {
         /* network blip — next minute will retry */
@@ -420,6 +517,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   }, [ready, displayId, refetch, playerKey]);
 
   const handleSlideDone = useCallback(() => {
+    liftExpiredBans();
     setCurrentIndex((prev) => {
       const next = prev + 1;
       if (next >= pool.length) {
@@ -435,7 +533,13 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       }
       return next;
     });
-  }, [pool.length, slides, bannedIds]);
+  }, [pool.length, slides, bannedIds, liftExpiredBans]);
+
+  handleSlideDoneRef.current = handleSlideDone;
+  const onSlideDone = useCallback(() => {
+    watchdogMissesRef.current = 0;
+    handleSlideDone();
+  }, [handleSlideDone]);
 
   // If a slide gets banned mid-cycle, drop it from the live pool too so the
   // rotation doesn't bring it back this cycle.
@@ -490,11 +594,13 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     <div className="relative w-full h-full bg-navy-900">
       <ManifestTheme theme={theme} />
       <FitCanvas orientation={orientation}>
-        <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} />
+        <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} onStuck={onVideoStuck} />
         <SlideFrame
           slideId={`${current.id}-${currentIndex}`}
           holdMs={holdMs}
-          onDone={handleSlideDone}
+          contentId={current.id}
+          onDone={onSlideDone}
+          onResourceError={onResourceError}
         >
           <SlideErrorBoundary
             displayId={displayId}

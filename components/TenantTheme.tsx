@@ -104,7 +104,7 @@ export async function TenantTheme({ children }: { children: React.ReactNode }) {
           slide templates use. */}
       <link rel="preconnect" href="https://fonts.googleapis.com" />
       <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-      <link rel="stylesheet" href={googleFontsHref} />
+      <link rel="stylesheet" href={googleFontsHref} crossOrigin="anonymous" />
       <div style={style} className="contents">
         {children}
       </div>

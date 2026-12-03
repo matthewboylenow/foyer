@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Foyer kiosk installer for Raspberry Pi (v2)
+# Foyer kiosk installer for Raspberry Pi (v2.1)
 # ==========================================
 #
 # Turns a Raspberry Pi running Raspberry Pi OS 64-bit (Lite or Desktop,
@@ -199,7 +199,10 @@ fi
 
 # ── 3. Kiosk launcher ────────────────────────────────────────────────────────
 say "Installing kiosk launcher"
-cat > /usr/local/bin/foyer-kiosk.sh <<'EOF'
+# Written to a staging file and moved into place: the running launcher is
+# a bash loop reading this very file, and truncating it under bash would
+# crash it (then Chromium would not be restarted on its next exit).
+cat > /usr/local/bin/.foyer-kiosk.sh.new <<'EOF'
 #!/usr/bin/env bash
 # Launched by the desktop session autostart. Rotates the output, then keeps
 # Chromium running in kiosk mode on the display URL. If Chromium exits (a
@@ -260,13 +263,20 @@ FLAGS=(
 # but exits immediately on others; set FOYER_OZONE_WAYLAND=1 in foyer.env to try it.
 [[ -n "${WAYLAND_DISPLAY:-}" && "${FOYER_OZONE_WAYLAND:-0}" == "1" ]] && FLAGS+=(--ozone-platform=wayland)
 
-# Don't hand Chromium a URL it can't reach — after a power cut the Pi is
-# often up before the Wi-Fi/router is. Wait (black screen) until Foyer
-# answers, then launch; same again if Chromium ever exits.
+# After a power cut the Pi is often up before the Wi-Fi/router is. Once the
+# player's service worker has been installed in this profile, Chromium can
+# start the cached page without any network, so wait at most 20 s and go;
+# before that first install (a brand-new Pi) wait until Foyer answers, or a
+# browser error page would be the first thing on the wall.
 wait_for_foyer() {
   local n=0
-  until curl -fsS --max-time 5 -o /dev/null "$FOYER_URL/api/display/$FOYER_DISPLAY_ID"; do
+  # ?resolve=1 is answered from the live store (no database, not counted as
+  # a page load).
+  until curl -fsS --max-time 5 -o /dev/null "$FOYER_URL/api/display/$FOYER_DISPLAY_ID?resolve=1"; do
     n=$((n + 1)); [[ $n -eq 1 || $((n % 12)) -eq 0 ]] && echo "$(date -Is) waiting for $FOYER_URL (network?)" >>"$LOG"
+    if [[ $n -ge 4 && -d "$PROFILE/Default/Service Worker/Database" ]]; then
+      echo "$(date -Is) starting offline from the cached player" >>"$LOG"; return 0
+    fi
     sleep 5
   done
 }
@@ -278,7 +288,7 @@ while true; do
   sleep 2
 done
 EOF
-chmod 0755 /usr/local/bin/foyer-kiosk.sh
+chmod 0755 /usr/local/bin/.foyer-kiosk.sh.new && mv -f /usr/local/bin/.foyer-kiosk.sh.new /usr/local/bin/foyer-kiosk.sh
 
 if [[ $AGENT_ONLY -eq 0 ]]; then
 say "Hooking into the session autostart"
