@@ -1,4 +1,5 @@
 import { notFound } from 'next/navigation';
+import { listGroups } from '@/lib/displays/groups';
 import { getCurrentTenant } from '@/lib/tenant';
 import { getSlideById, getSettingsWithMedia, getMediaById, getDisplaysByTenant, getCollectionsByTenant } from '@/lib/db/queries';
 import { SlideEditor } from '@/components/admin/SlideEditor';
@@ -18,6 +19,7 @@ export default async function EditSlidePage({
   const settings = tenant ? await getSettingsWithMedia(tenant.id) : null;
   const tenantLogoUrl = settings?.logoMedia?.blobUrl ?? null;
   const displays = tenant ? await getDisplaysByTenant(tenant.id) : [];
+  const groups = tenant ? (await listGroups(tenant.id)).map((g) => ({ id: g.id, name: g.name, displayIds: g.displayIds as string[] })) : [];
   const collections = tenant ? await getCollectionsByTenant(tenant.id) : [];
 
   async function resolveContentMedia(content: unknown) {
@@ -59,6 +61,7 @@ export default async function EditSlidePage({
       initialSlide={slide as SlideWithContent}
       tenantLogoUrl={tenantLogoUrl}
       displays={displays.map((d) => ({ id: d.id, name: d.name, orientation: d.orientation }))}
+      groups={groups}
       collections={collections}
       initialMedia={{ portrait: portraitMedia, landscape: landscapeMedia }}
     />

@@ -1,9 +1,7 @@
-import { eq } from 'drizzle-orm';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 import { logAudit } from '@/lib/auth/session';
-import { db } from '@/lib/db/client';
-import { displays } from '@/lib/db/schema';
+import { targetIdsFor } from '@/lib/displays/groups';
 import { listOverrides, parseOverrideInput, saveOverride, OverrideConflict } from '@/lib/overrides/store';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -28,8 +26,7 @@ export async function POST(req: Request) {
   const g = await gate();
   if ('error' in g) return g.error;
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-  const ids = (await db.query.displays.findMany({ where: eq(displays.tenantId, g.tenant.id), columns: { id: true } })).map((d) => d.id);
-  const input = parseOverrideInput(body, ids);
+  const input = parseOverrideInput(body, await targetIdsFor(g.tenant.id));
   if (typeof input === 'string') return Response.json({ error: input }, { status: 400 });
   try {
     const row = await saveOverride(g.tenant.id, input, g.session?.user?.email ?? null);

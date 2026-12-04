@@ -1,5 +1,6 @@
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { groupMapFor } from '@/lib/displays/groups';
 import { collections, overrides, settings, slides, type Override, type OverrideContent, type OverrideRecurrence } from '@/lib/db/schema';
 import { inArray, like } from 'drizzle-orm';
 import { conflictsWith, validRecurrence } from './schedule';
@@ -37,7 +38,8 @@ export class OverrideConflict extends Error {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Parse and validate a request body into an OverrideInput, or return an error message. */
-export function parseOverrideInput(body: Record<string, unknown>, displayIds: string[]): OverrideInput | string {
+/** `targetIds` are the ids a target may name: the tenant's displays and groups. */
+export function parseOverrideInput(body: Record<string, unknown>, targetIds: string[]): OverrideInput | string {
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
   if (!name) return 'A name is required';
   const kind = body.kind;
@@ -57,7 +59,7 @@ export function parseOverrideInput(body: Record<string, unknown>, displayIds: st
   } else {
     return 'Unknown override kind';
   }
-  const targets = Array.isArray(body.targetDisplays) ? (body.targetDisplays as unknown[]).filter((x): x is string => typeof x === 'string' && displayIds.includes(x)) : [];
+  const targets = Array.isArray(body.targetDisplays) ? [...new Set((body.targetDisplays as unknown[]).filter((x): x is string => typeof x === 'string' && targetIds.includes(x)))] : [];
   const priority = Number(body.priority);
   const startAt = body.startAt ? new Date(body.startAt as string) : null;
   const endAt = body.endAt ? new Date(body.endAt as string) : null;
@@ -120,9 +122,9 @@ export async function tenantZone(tenantId: string): Promise<string> {
 /** Insert or update; refuses a same-priority clash (OverrideConflict). */
 /** The overrides `input` would clash with (same priority, overlap, shared screens). */
 export async function findConflicts(tenantId: string, input: OverrideInput, id?: string, now = new Date()): Promise<Override[]> {
-  const [zone, others] = await Promise.all([tenantZone(tenantId), db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId) })]);
+  const [zone, others, groups] = await Promise.all([tenantZone(tenantId), db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId) }), groupMapFor(tenantId)]);
   const candidate = { id: id ?? 'new', name: input.name, priority: input.priority, startAt: input.startAt, endAt: input.endAt, recurrence: input.recurrence, active: input.active, endedAt: null, targetDisplays: input.targetDisplays, createdAt: now };
-  return conflictsWith(candidate, others, zone, now);
+  return conflictsWith(candidate, others, zone, now, groups);
 }
 
 /** Insert or update; refuses a same-priority clash (OverrideConflict) and

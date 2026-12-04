@@ -1,7 +1,9 @@
 import { and, desc, eq, inArray, or } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
+import { groupMapFor } from '@/lib/displays/groups';
 import { overrides, playlistSnapshots, settings, slides } from '@/lib/db/schema';
 import { activeOverrideFor, compactOverride, expand, overridesFingerprint, type CompactOverride } from '@/lib/overrides/schedule';
+import { idsForDisplay, type GroupMap } from '@/lib/displays/targets';
 import { live } from '@/lib/live';
 import { sha256Hex } from './sha256';
 
@@ -43,6 +45,9 @@ export interface PubRecord {
   overrides?: CompactOverride[];
   /** The tenant's IANA time zone (recurring rules are read in it). */
   timezone?: string;
+  /** Display groups (group id → display ids), so a heartbeat can resolve
+   *  group targets for a display without a database. */
+  groups?: GroupMap;
 }
 
 /**
@@ -50,7 +55,7 @@ export interface PubRecord {
  * one, a fix in how slides are resolved). The manifest URL is immutable
  * and cached for a year, so the bytes may only change when the URL does.
  */
-export const MANIFEST_SCHEMA = 3;
+export const MANIFEST_SCHEMA = 4;
 
 /** The quiet-hours policy ships inside the manifest, so its spec is an
  *  input to the version. Read from the environment until it moves to settings. */
@@ -72,6 +77,9 @@ export interface VersionDoc {
   quiet: string;
   /** PubRecord.overridesVersion. */
   overrides: string;
+  /** The groups this display is in (sorted ids, comma-joined; '' = none):
+   *  slide targets may name a group, so membership is part of the version. */
+  groups: string;
   /** The override in effect for this display at the time of hashing ('' = none). */
   overrideId: string;
   /** The display's default content (canonical JSON) or ''. */
@@ -120,8 +128,10 @@ export function versionDocFor(
   // The winner at `now`, from the compact schedules: this is what makes an
   // override start and stop on time (within a heartbeat), independent of
   // boundaries or when the pointer was last rebuilt.
-  const winner = pub.overrides?.length ? activeOverrideFor(pub.overrides.map(expand), display.id, pub.timezone || 'UTC', now) : null;
+  const ids = idsForDisplay(display.id, pub.groups);
+  const winner = pub.overrides?.length ? activeOverrideFor(pub.overrides.map(expand), ids, pub.timezone || 'UTC', now) : null;
   return {
+    groups: ids.slice(1).join(','),
     overrides: pub.overridesVersion ?? '',
     overrideId: winner?.id ?? '',
     defaultContent: display.defaultContent ? JSON.stringify(display.defaultContent) : '',
@@ -142,6 +152,7 @@ export function canonicalDoc(doc: VersionDoc): string {
     schema: doc.schema,
     overrides: doc.overrides,
     overrideId: doc.overrideId,
+    groups: doc.groups,
     defaultContent: doc.defaultContent,
     snapshotId: doc.snapshotId,
     displayId: doc.displayId,
@@ -201,10 +212,15 @@ export async function buildPubRecord(tenantId: string, snapshotId?: string): Pro
 
 /** The override-related fields of a record, built from Neon without
  *  touching the snapshot (overrides, their slides, the time zone). */
-export async function overrideFields(tenantId: string): Promise<Pick<PubRecord, 'overridesVersion' | 'overrides' | 'timezone'>> {
-  const [s, ov] = await Promise.all([
+export type LiveFields = Pick<PubRecord, 'overridesVersion' | 'overrides' | 'timezone' | 'groups'>;
+
+/** The fields of a record that are live (not staged by a publish): the
+ *  overrides, the time zone and the display groups. */
+export async function overrideFields(tenantId: string): Promise<LiveFields> {
+  const [s, ov, groups] = await Promise.all([
     db.query.settings.findFirst({ where: eq(settings.tenantId, tenantId), columns: { timezone: true } }),
     db.query.overrides.findMany({ where: eq(overrides.tenantId, tenantId), orderBy: (t, { asc }) => [asc(t.id)] }),
+    groupMapFor(tenantId),
   ]);
   const live = ov.filter((o) => o.active);
   const slideIds = live.flatMap((o) => (o.content.kind === 'slides' ? o.content.slideIds : []));
@@ -216,7 +232,15 @@ export async function overrideFields(tenantId: string): Promise<Pick<PubRecord, 
       })
     : [];
   const fingerprint = [overridesFingerprint(live), ...refs.map((r) => `s:${r.id}:${new Date(r.updatedAt).getTime()}:${r.active ? 1 : 0}`).sort()].join('|');
-  return { overridesVersion: live.length ? fingerprint : '', overrides: live.map(compactOverride), timezone: s?.timezone || 'UTC' };
+  return { overridesVersion: live.length ? fingerprint : '', overrides: live.map(compactOverride), timezone: s?.timezone || 'UTC', groups };
+}
+
+/** Are the record's live fields the same as freshly computed ones? */
+export function liveFieldsEqual(cur: PubRecord, fields: LiveFields): boolean {
+  return (cur.overridesVersion ?? '') === (fields.overridesVersion ?? '')
+    && (cur.timezone ?? 'UTC') === (fields.timezone ?? 'UTC')
+    && JSON.stringify(cur.overrides ?? []) === JSON.stringify(fields.overrides ?? [])
+    && JSON.stringify(cur.groups ?? {}) === JSON.stringify(fields.groups ?? {});
 }
 
 /**
@@ -231,7 +255,7 @@ export async function touchPubOverrides(tenantId: string): Promise<void> {
   await updateNextStartHint(fields.overrides ?? []).catch(() => {});
   const cur = await getPubRecord(tenantId);
   if (!cur) return; // nothing published yet: nothing for an override to replace
-  if ((cur.overridesVersion ?? '') === fields.overridesVersion && (cur.timezone ?? 'UTC') === fields.timezone && JSON.stringify(cur.overrides ?? []) === JSON.stringify(fields.overrides)) return;
+  if (liveFieldsEqual(cur, fields)) return;
   await live().set(pubKey(tenantId), JSON.stringify({ ...cur, ...fields }));
 }
 /**
@@ -308,7 +332,7 @@ export async function repairPubRecord(tenantId: string): Promise<'ok' | 'rebuilt
   // are a function of the data alone, so an unchanged tenant is 'ok' hour
   // after hour.
   const fields = await overrideFields(tenantId);
-  if ((cur.overridesVersion ?? '') !== fields.overridesVersion || (cur.timezone ?? 'UTC') !== fields.timezone || JSON.stringify(cur.overrides ?? []) !== JSON.stringify(fields.overrides)) {
+  if (!liveFieldsEqual(cur, fields)) {
     await live().set(pubKey(tenantId), JSON.stringify({ ...cur, ...fields }));
     return 'settings';
   }

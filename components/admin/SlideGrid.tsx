@@ -30,11 +30,14 @@ import { cn } from '@/lib/utils';
 import { templates } from '@/components/templates';
 import { SlideCard, type SlideCardData } from './SlideCard';
 import { COLLECTION_COLORS } from './CollectionPicker';
+import { TargetPicker, type TargetDisplay, type TargetGroup } from './TargetPicker';
 import type { Collection } from '@/lib/db/schema';
 
 interface SlideGridProps {
   slides: SlideCardData[];
   collections?: Collection[];
+  displays?: TargetDisplay[];
+  groups?: TargetGroup[];
 }
 
 type StatusFilter = 'all' | 'active' | 'inactive';
@@ -56,7 +59,7 @@ const TEMPLATE_LABELS = Object.fromEntries(
   Object.entries(templates).map(([k, v]) => [k, v.label]),
 );
 
-export function SlideGrid({ slides: initialSlides, collections = [] }: SlideGridProps) {
+export function SlideGrid({ slides: initialSlides, collections = [], displays = [], groups = [] }: SlideGridProps) {
   const router = useRouter();
   const [slides, setSlides] = useState<SlideCardData[]>(initialSlides);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
@@ -64,6 +67,7 @@ export function SlideGrid({ slides: initialSlides, collections = [] }: SlideGrid
   const [collectionFilter, setCollectionFilter] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [assigning, setAssigning] = useState<string[] | null>(null);
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -282,6 +286,32 @@ export function SlideGrid({ slides: initialSlides, collections = [] }: SlideGrid
         ),
       );
       toast.error("Couldn't update collection");
+    }
+  }
+
+  /** Bulk assignment: every selected slide gets the same target list
+   *  (display and group ids; empty = every screen). */
+  async function bulkAssign(targets: string[]) {
+    const ids = Array.from(selected);
+    setSlides((prev) => prev.map((s) => (selected.has(s.id) ? { ...s, targetDisplays: targets } : s)));
+    try {
+      const results = await Promise.all(
+        ids.map((id) =>
+          fetch(`/api/slides/${id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targetDisplays: targets }),
+          }),
+        ),
+      );
+      if (results.some((r) => !r.ok)) throw new Error('Failed');
+      toast.success(`${ids.length} slide${ids.length === 1 ? '' : 's'} now on ${targets.length === 0 ? 'every screen' : 'the chosen screens'}`);
+      notifySlidesChanged();
+      setSelected(new Set());
+      setAssigning(null);
+    } catch {
+      toast.error("Couldn't update slides");
+      router.refresh();
     }
   }
 
@@ -509,6 +539,15 @@ export function SlideGrid({ slides: initialSlides, collections = [] }: SlideGrid
             >
               Deactivate
             </button>
+            {displays.length > 0 && (
+              <button
+                onClick={() => setAssigning((a) => (a ? null : []))}
+                className="px-3 py-1 rounded-md bg-cream/10 hover:bg-cream/15"
+                title="Choose which screens or groups these slides show on"
+              >
+                Show on…
+              </button>
+            )}
             <button
               onClick={bulkDelete}
               className="px-3 py-1 rounded-md bg-rust hover:bg-rust-700 text-cream"
@@ -522,6 +561,16 @@ export function SlideGrid({ slides: initialSlides, collections = [] }: SlideGrid
             >
               <X size={14} />
             </button>
+          </div>
+        </div>
+      )}
+      {selected.size > 0 && assigning !== null && (
+        <div className="rounded-lg border border-border bg-white p-4 space-y-3">
+          <p className="text-sm font-medium text-navy">Show the {selected.size} selected slide{selected.size === 1 ? '' : 's'} on</p>
+          <TargetPicker compact displays={displays} groups={groups} value={assigning} onChange={setAssigning} />
+          <div className="flex gap-2">
+            <button onClick={() => bulkAssign(assigning)} className={cn(buttonVariants({ size: 'sm' }))}>Apply</button>
+            <button onClick={() => setAssigning(null)} className={cn(buttonVariants({ size: 'sm', variant: 'ghost' }))}>Cancel</button>
           </div>
         </div>
       )}

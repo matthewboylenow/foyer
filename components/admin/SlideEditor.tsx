@@ -14,6 +14,7 @@ import { ActiveToggle } from './ActiveToggle';
 import { TimePicker } from './TimePicker';
 import { PasteParser } from './PasteParser';
 import { LivePreview } from './LivePreview';
+import { TargetPicker, type TargetGroup } from './TargetPicker';
 import { ImageUpload } from './ImageUpload';
 import { VideoUpload } from './VideoUpload';
 import { StyleSection } from './StyleSection';
@@ -39,6 +40,7 @@ interface SlideEditorProps {
   initialSlide: SlideWithContent | null;
   tenantLogoUrl?: string | null;
   displays?: { id: string; name: string; orientation?: string }[];
+  groups?: TargetGroup[];
   collections?: Collection[];
   initialMedia?: {
     portrait?: OrientationMedia;
@@ -109,6 +111,7 @@ export function SlideEditor({
   initialSlide,
   tenantLogoUrl,
   displays = [],
+  groups = [],
   collections: initialCollections = [],
   initialMedia,
 }: SlideEditorProps) {
@@ -116,6 +119,7 @@ export function SlideEditor({
   const isNew = !initialSlide;
 
   const [title, setTitle] = useState(initialSlide?.title ?? '');
+  const [sideBySide, setSideBySide] = useState(false);
   const [collections, setCollections] = useState<Collection[]>(initialCollections);
   const [collectionId, setCollectionId] = useState<string | null>(
     initialSlide?.collectionId ?? null,
@@ -455,8 +459,13 @@ export function SlideEditor({
               <h3 className="font-medium text-sm">
                 Preview ·{' '}
                 <span className="text-muted-foreground">
-                  {activeOrientation === 'portrait' ? 'Vertical' : 'Horizontal'}
+                  {sideBySide && portraitHas && landscapeHas ? 'Both' : activeOrientation === 'portrait' ? 'Vertical' : 'Horizontal'}
                 </span>
+                {portraitHas && landscapeHas && (
+                  <button type="button" onClick={() => setSideBySide((v) => !v)} className="ml-2 text-xs text-navy underline">
+                    {sideBySide ? 'one at a time' : 'side by side'}
+                  </button>
+                )}
               </h3>
               {!isNew && initialSlide && (
                 <a
@@ -469,7 +478,32 @@ export function SlideEditor({
                 </a>
               )}
             </div>
-            {(activeOrientation === 'portrait' ? portraitHas : landscapeHas) ? (
+            {sideBySide && portraitHas && landscapeHas ? (
+              <div className="flex flex-wrap items-start gap-3">
+                <LivePreview
+                  templateType={templateType}
+                  content={portraitContent}
+                  orientation="portrait"
+                  logoUrl={portraitMedia.logoUrl ?? tenantLogoUrl ?? null}
+                  bgImageUrl={portraitMedia.bgImageUrl ?? null}
+                  bgVideoUrl={portraitMedia.bgVideoUrl ?? null}
+                  phoneMockupUrl={portraitMedia.phoneMockupUrl ?? null}
+                  imageUrl={portraitMedia.imageUrl ?? null}
+                  width={170}
+                />
+                <LivePreview
+                  templateType={templateType}
+                  content={landscapeContent}
+                  orientation="landscape"
+                  logoUrl={landscapeMedia.logoUrl ?? tenantLogoUrl ?? null}
+                  bgImageUrl={landscapeMedia.bgImageUrl ?? null}
+                  bgVideoUrl={landscapeMedia.bgVideoUrl ?? null}
+                  phoneMockupUrl={landscapeMedia.phoneMockupUrl ?? null}
+                  imageUrl={landscapeMedia.imageUrl ?? null}
+                  width={300}
+                />
+              </div>
+            ) : (activeOrientation === 'portrait' ? portraitHas : landscapeHas) ? (
               <LivePreview
                 templateType={templateType}
                 content={activeContent}
@@ -657,37 +691,9 @@ export function SlideEditor({
             <div className="space-y-3">
               <h3 className="font-medium text-sm">Which TVs</h3>
               <p className="text-xs text-muted-foreground">
-                Leave everything unchecked to show on every TV.
+                Leave everything unchecked to show on every TV. A group follows its members as they change.
               </p>
-              <div className="space-y-2">
-                {displays.map((d) => {
-                  const checked = targetDisplays.includes(d.id);
-                  return (
-                    <label key={d.id} className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => {
-                          setTargetDisplays((prev) =>
-                            checked ? prev.filter((id) => id !== d.id) : [...prev, d.id],
-                          );
-                        }}
-                        className="accent-rust w-4 h-4"
-                      />
-                      <span className="text-sm">{d.name}</span>
-                    </label>
-                  );
-                })}
-              </div>
-              {targetDisplays.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setTargetDisplays([])}
-                  className="text-xs text-rust underline"
-                >
-                  Show on every TV instead
-                </button>
-              )}
+              <TargetPicker displays={displays} groups={groups} value={targetDisplays} onChange={setTargetDisplays} />
             </div>
           )}
             </div>

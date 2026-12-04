@@ -1,4 +1,5 @@
 import type { Override, OverrideRecurrence } from '@/lib/db/schema';
+import { targetsOverlap, type GroupMap } from '@/lib/displays/targets';
 
 /**
  * Pure scheduling logic for overrides: when is one in effect, which one
@@ -137,14 +138,17 @@ export function overrideInEffect(o: OverrideLike, zone: string, at: Date): boole
   return occ.some((x) => x.start <= at && at < x.end);
 }
 
-export function targetsDisplay(o: Pick<OverrideLike, 'targetDisplays'>, displayId: string): boolean {
+/** `display` is the display's id, or the ids it answers to (its own and its
+ *  groups', see lib/displays/groups.ts idsForDisplay). */
+export function targetsDisplay(o: Pick<OverrideLike, 'targetDisplays'>, display: string | readonly string[]): boolean {
   const t = (o.targetDisplays as string[] | null) ?? [];
-  return t.length === 0 || t.includes(displayId);
+  const ids = typeof display === 'string' ? [display] : display;
+  return t.length === 0 || t.some((x) => ids.includes(x));
 }
 
 /** The override that wins on a display at `at`: highest priority, then the
  *  most recently created. Null when none applies. */
-export function activeOverrideFor<T extends OverrideLike>(all: T[], displayId: string, zone: string, at: Date): T | null {
+export function activeOverrideFor<T extends OverrideLike>(all: T[], displayId: string | readonly string[], zone: string, at: Date): T | null {
   const live = all.filter((o) => targetsDisplay(o, displayId) && overrideInEffect(o, zone, at));
   live.sort((a, b) => b.priority - a.priority || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return live[0] ?? null;
@@ -153,7 +157,7 @@ export function activeOverrideFor<T extends OverrideLike>(all: T[], displayId: s
 /** The next instant after `now` at which some override's effect on this
  *  display starts or stops (null when none within the horizon). For the
  *  dashboard only: versions move at heartbeat time, not at boundaries. */
-export function nextOverrideChange(all: OverrideLike[], displayId: string, zone: string, now: Date): Date | null {
+export function nextOverrideChange(all: OverrideLike[], displayId: string | readonly string[], zone: string, now: Date): Date | null {
   const to = new Date(now.getTime() + RECURRENCE_HORIZON_DAYS * DAY_MS);
   let best: number | null = null;
   const consider = (t: number | null | undefined) => {
@@ -204,14 +208,12 @@ function windowsOverlap(a: OverrideLike, b: OverrideLike, zone: string, now: Dat
 /** Overrides that clash with `candidate`: same priority, overlapping
  *  effect, a shared target. Different priorities never clash (the higher
  *  simply wins). */
-export function conflictsWith<T extends OverrideLike>(candidate: OverrideLike, others: T[], zone: string, now: Date = new Date()): T[] {
+export function conflictsWith<T extends OverrideLike>(candidate: OverrideLike, others: T[], zone: string, now: Date = new Date(), groups: GroupMap = {}): T[] {
   return others.filter((o) => {
     if (o.id === candidate.id || !o.active || !candidate.active) return false;
     if (o.priority !== candidate.priority) return false;
-    const ta = (candidate.targetDisplays as string[]) ?? [];
-    const tb = (o.targetDisplays as string[]) ?? [];
-    const shared = ta.length === 0 || tb.length === 0 || ta.some((d) => tb.includes(d));
-    if (!shared) return false;
+    // Targets may be display or group ids: expand both before comparing.
+    if (!targetsOverlap(candidate.targetDisplays as string[], o.targetDisplays as string[], groups)) return false;
     return windowsOverlap(candidate, o, zone, now);
   });
 }

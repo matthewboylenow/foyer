@@ -2,6 +2,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { getPubRecord, versionDocFor, versionOf, nextBoundaryAfter } from '@/lib/manifest/pointer';
 import { expand, nextOverrideChange, occurrenceEndAt } from '@/lib/overrides/schedule';
+import { idsForDisplay } from '@/lib/displays/targets';
 import { getManifestText, rememberVersionDoc } from '@/lib/manifest/build';
 import { devices, displays, slides, media, settings, type SlideWithContent, deviceHealthDays } from '@/lib/db/schema';
 import type { DeviceConfig, DeviceKind } from '@/lib/db/schema';
@@ -254,7 +255,7 @@ export async function GET() {
       // or the next dated-slide boundary.
       const zone = pub.timezone || 'UTC';
       const compact = (pub.overrides ?? []).map(expand);
-      const nextOv = nextOverrideChange(compact, d.id, zone, nowDate);
+      const nextOv = nextOverrideChange(compact, idsForDisplay(d.id, pub.groups), zone, nowDate);
       const nextSlide = nextBoundaryAfter(pub, nowDate);
       const candidates = [nextOv?.getTime() ?? null, nextSlide].filter((x): x is number => x !== null);
       if (override && doc.overrideId) {
