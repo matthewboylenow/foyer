@@ -1,6 +1,6 @@
 import { and, count, desc, eq, gt, gte, isNull, lt, lte, min, ne, or, sql } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
-import { devices, displays, displayEvents, errors, overrides, settings, tenants } from '@/lib/db/schema';
+import { deviceHealthDays, devices, displays, displayEvents, errors, overrides, settings, tenants } from '@/lib/db/schema';
 import type { AgentCommand, Display, DisplayEvent, Settings } from '@/lib/db/schema';
 import {
   agentStatus,
@@ -9,12 +9,13 @@ import {
   offlineAfterSec,
   parseEmailList,
   type Outage,
-} from '@/lib/monitoring';
+ summariseHealthHours } from '@/lib/monitoring';
 import { getResend, resolveFromAddress } from '@/lib/email';
 import { live, liveDegraded } from '@/lib/live';
 import {
   cached,
   clearOfflineFlag,
+  getDeviceHealthHours,
   getDeviceLiveMany,
   getPlayerLiveMany,
   queueAgentCommand,
@@ -176,13 +177,87 @@ export async function resolveOutage(display: DisplayCore, now = new Date()): Pro
       .set({ resolvedAt: now })
       .where(eq(displayEvents.id, open.id));
     if (open.alertedAt) {
+      // The recovery email waits until the screen has stayed back for five
+      // minutes (sendPendingRecoveries, from the cron); a bounce cancels it.
       const downFor = (now.getTime() - new Date(open.at).getTime()) / 1000;
-      const full = await db.query.displays.findFirst({ where: eq(displays.id, display.id) });
-      if (full) await sendDisplayAlert(full, 'up', { downForSec: downFor }).catch((err) =>
-        console.error('[fleet] recovery email failed', err),
-      );
+      // 24 h TTL: a screen that comes back during quiet hours (23–06) is
+      // still reported in the morning; the settle check uses backAt.
+      await live().set(`t:${display.tenantId}:d:${display.id}:pendingup`, JSON.stringify({ backAt: now.getTime(), downForSec: Math.round(downFor) }), 24 * 3600).catch(() => {});
+    }
+    await live().incr(`t:${display.tenantId}:d:${display.id}:flaps:${now.toISOString().slice(0, 13)}`, 2 * 3600).catch(() => {});
+  }
+}
+
+const RECOVERY_SETTLE_MS = 5 * 60_000;
+const FLAPS_PER_HOUR = 3;
+
+/** Has this screen gone down at least FLAPS_PER_HOUR times this hour? */
+async function flapping(display: Pick<Display, 'id' | 'tenantId'>, now: Date): Promise<boolean> {
+  const n = Number((await live().get(`t:${display.tenantId}:d:${display.id}:flaps:${now.toISOString().slice(0, 13)}`)) ?? 0);
+  return n >= FLAPS_PER_HOUR;
+}
+
+/** One email per screen per hour while it keeps bouncing. */
+async function sendFlapSummary(display: Display, now: Date): Promise<boolean> {
+  const hour = now.toISOString().slice(0, 13);
+  if ((await live().incr(`t:${display.tenantId}:d:${display.id}:flapmail:${hour}`, 2 * 3600)) !== 1) return false;
+  const n = Number((await live().get(`t:${display.tenantId}:d:${display.id}:flaps:${hour}`)) ?? 0);
+  const { settings: s, name } = await tenantContext(display.tenantId);
+  const to = parseEmailList(s?.alertEmails);
+  if (to.length === 0) return false;
+  await getResend().emails.send({
+    from: resolveFromAddress(s),
+    to,
+    subject: `Screen unstable: ${display.name}`,
+    text: [
+      `The "${display.name}" screen has gone offline and come back ${n} times in the last hour.`,
+      'That usually means a loose power or network connection, or Wi-Fi at the edge of its range.',
+      `${process.env.NEXT_PUBLIC_APP_URL ?? process.env.AUTH_URL ?? ''}/admin/displays`,
+      '',
+      `You will get at most one of these an hour. — ${name}`,
+    ].join('\n'),
+  });
+  return true;
+}
+
+/** Send the queued "back online" emails for screens that have stayed back
+ *  five minutes; drop the ones that went down again. `down` says, from the
+ *  live beats just read (not the cached Neon snapshot, which can be minutes
+ *  stale), whether each display is silent right now. A screen that keeps
+ *  bouncing gets the hourly flap summary instead of a recovery email, so
+ *  its "down" email is never left dangling. */
+export async function sendPendingRecoveries(now: Date, all: Display[], down: boolean[], maintenanceDisplays: Set<string> = new Set()): Promise<number> {
+  let sent = 0;
+  for (const [i, d] of all.entries()) {
+    const key = `t:${d.tenantId}:d:${d.id}:pendingup`;
+    const raw = await live().get(key);
+    if (!raw) continue;
+    let pending: { backAt: number; downForSec: number };
+    try {
+      pending = JSON.parse(raw) as { backAt: number; downForSec: number };
+    } catch {
+      await live().del(key);
+      continue;
+    }
+    if (down[i]) {
+      await live().del(key); // bounced: no recovery email for that one
+      continue;
+    }
+    if (now.getTime() - pending.backAt < RECOVERY_SETTLE_MS) continue;
+    await live().del(key);
+    if (maintenanceDisplays.has(d.id)) continue;
+    try {
+      if (await flapping(d, now)) {
+        if (await sendFlapSummary(d, now)) sent++;
+        continue;
+      }
+      await sendDisplayAlert(d, 'up', { downForSec: pending.downForSec });
+      sent++;
+    } catch (err) {
+      console.error('[fleet] recovery email failed', err);
     }
   }
+  return sent;
 }
 
 /** Outages overlapping the last `windowMs` (plus any still open). */
@@ -436,6 +511,11 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
     return 0;
   });
 
+  // Devices in maintenance mode silence their display's alerts (the card
+  // shows a wrench instead). Cached ten minutes; the device PATCH route
+  // drops the cache, so a change applies on the next run.
+  const maintenanceDisplays = new Set(await maintenanceDisplayIds());
+
   const settingsByTenant = new Map<string, Settings | undefined>();
 
   for (const [i, d] of all.entries()) {
@@ -459,6 +539,7 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
     }
     const s = settingsByTenant.get(d.tenantId);
     if (parseEmailList(s?.alertEmails).length === 0) continue;
+    if (maintenanceDisplays.has(d.id)) continue;
 
     const thresholdMs = (s?.alertOfflineAfterMin ?? 10) * 60_000;
     if (now.getTime() - new Date(after.offlineSince).getTime() < thresholdMs) continue;
@@ -487,6 +568,11 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
     if (!claimed) continue;
 
     try {
+      if (await flapping(after, now)) {
+        // A screen bouncing all hour gets one summary, not an email per bounce.
+        if (await sendFlapSummary(after, now)) alerted++;
+        continue;
+      }
       await sendDisplayAlert(after, 'down', { since: new Date(open.at) });
       alerted++;
     } catch (err) {
@@ -495,17 +581,28 @@ export async function runDisplayCheck(now = new Date()): Promise<{ checked: numb
     }
   }
 
+  // After the loop, so a screen that went down again since the snapshot
+  // was taken is judged by its current beat, not the stale row.
+  const down = all.map((_, i) => {
+    const beat = lives[i]?.lastBeat ?? null;
+    return !beat || (now.getTime() - beat.getTime()) / 1000 > offlineAfterSec(now);
+  });
+  await sendPendingRecoveries(now, all, down, maintenanceDisplays).catch((err) => console.error('[fleet] recovery emails failed', err));
+
   // Last, so a slow Blob fetch can never delay an outage alert.
   await hourlyMediaHashes(now).catch((err) => console.error('[fleet] media hash backfill failed', err));
   return { checked: all.length, newOutages, alerted, errorAlerts, housekeeping: housekeeping || undefined };
 }
 
-/**
- * Once a day (first cron run after 06:00): prune old error reports and the
- * legacy page-load events, and sweep expired rows out of the degraded-mode
- * key-value table. Guarded by a live-store key so the other 200 runs a day
- * do nothing.
- */
+export const MAINTENANCE_CACHE = 'maintenance';
+
+/** Display ids whose device is in maintenance mode (cached ten minutes). */
+export async function maintenanceDisplayIds(): Promise<string[]> {
+  return cached<string[]>('global', MAINTENANCE_CACHE, 10 * 60, async () =>
+    (await db.query.devices.findMany({ where: sql`(${devices.config}->>'maintenance')::boolean = true`, columns: { displayId: true } })).map((d) => d.displayId),
+  ).catch(() => []);
+}
+
 /**
  * Once an hour: repair each tenant's publication pointer where it is
  * provably wrong (missing, at a pruned snapshot, settings version behind
@@ -532,10 +629,18 @@ export async function hourlyMediaHashes(now = new Date()): Promise<number> {
   return backfillMediaHashes(5);
 }
 
+/**
+ * Once a day, on the first non-quiet cron run after 00:00 UTC: roll
+ * yesterday's device health into Neon, prune old error reports and the
+ * legacy page-load events, and sweep expired rows out of the degraded-mode
+ * key-value table. Guarded by a live-store key so the other 200 runs a day
+ * do nothing.
+ */
 export async function dailyHousekeeping(now = new Date()): Promise<boolean> {
   const day = now.toISOString().slice(0, 10);
   const claimed = await live().incr(`global:housekeeping:${day}`, 2 * 24 * 3600);
   if (claimed !== 1) return false;
+  await dailyDeviceRollup(now).catch((err) => console.error('[fleet] device rollup failed', err));
   await pruneOldErrors(now).catch((err) => console.error('[fleet] prune errors failed', err));
   await pruneLegacyLoadEvents(now).catch((err) => console.error('[fleet] prune load events failed', err));
   await db.execute(sql`delete from live_kv where expires_at is not null and expires_at < now()`).catch((err) =>
@@ -585,7 +690,8 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
     if (await live().get(claimKey)) continue;
     const targets = (o.targetDisplays as string[]) ?? [];
     const rows = await db.query.devices.findMany({ where: eq(devices.tenantId, o.tenantId) });
-    const relevant = rows.filter((dv) => dv.kind === 'pi' && (targets.length === 0 || targets.includes(dv.displayId)));
+    // Screens in maintenance are expected to be down and are not reported.
+    const relevant = rows.filter((dv) => dv.kind === 'pi' && !dv.config?.maintenance && (targets.length === 0 || targets.includes(dv.displayId)));
     if (relevant.length === 0) continue;
     const lives = await getDeviceLiveMany(relevant.map((dv) => ({ tenantId: dv.tenantId, deviceId: dv.id, displayId: dv.displayId })));
     const notReady = relevant.map((dv, i) => {
@@ -625,4 +731,26 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
     }
   }
   return sent;
+}
+
+
+
+/** Yesterday's (UTC) health, one Neon row per enrolled device: the only
+ *  per-minute telemetry that reaches Neon; the hourly detail lives in the
+ *  store. A device enrolled before the day began but silent all day gets a
+ *  0 % row (that is the day the admin most wants to see). */
+export async function dailyDeviceRollup(now = new Date()): Promise<number> {
+  const y = new Date(now.getTime() - 24 * 3600_000);
+  const day = y.toISOString().slice(0, 10);
+  const dayStart = new Date(`${day}T00:00:00Z`);
+  const rows = await db.query.devices.findMany({ columns: { id: true, tenantId: true, displayId: true, enrolledAt: true } });
+  let written = 0;
+  for (const dv of rows) {
+    const hours = await getDeviceHealthHours({ tenantId: dv.tenantId, deviceId: dv.id, displayId: dv.displayId }, day);
+    if (hours.every((h) => h === null) && new Date(dv.enrolledAt) >= dayStart) continue;
+    const sum = summariseHealthHours(hours);
+    await db.insert(deviceHealthDays).values({ tenantId: dv.tenantId, deviceId: dv.id, displayId: dv.displayId, day, ...sum }).onConflictDoNothing();
+    written++;
+  }
+  return written;
 }

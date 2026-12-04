@@ -66,6 +66,19 @@ describe('UpstashStore wire shapes', () => {
     expect(await store([[0, [], 0, []]]).beat({ liveKey: 'l', reloadKey: 'r', getKeys: [], now: 6, slideId: null, viewport: null, deviceId: null, activeVersion: null, minIntervalMs: 0, ttlSec: 86400 })).toMatchObject({ limited: false, prev: null });
   });
 
+  it('checkin passes the health hash as the last key, flagged in ARGV', async () => {
+    const calls: unknown[][] = [];
+    const redis = { eval: async (...a: unknown[]) => { calls.push(a); return [0, 1, null, ['g'], []]; } } as never;
+    const store = new UpstashStore(redis);
+    const r = await store.checkin({ agentKey: 'a', cmdKey: 'c', getKeys: ['k1'], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400, health: { key: 'h', tick: { tempC: 48.2, throttled: true }, ttlSec: 172800 } });
+    expect(calls[0][1]).toEqual(['a', 'c', 'k1', 'h']);
+    expect(calls[0][2]).toEqual(['1', '0', '{}', '86400', '1', '172800', '48.2', '1']);
+    expect(r.gets).toEqual(['g']);
+    await store.checkin({ agentKey: 'a', cmdKey: 'c', getKeys: ['k1'], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
+    expect(calls[1][1]).toEqual(['a', 'c', 'k1']);
+    expect(calls[1][2]).toEqual(['1', '0', '{}', '86400', '0', '0', '', '0']);
+  });
+
   it('checkin decodes first contact and the command', async () => {
     const r = await store([[0, 1, '{"command":"reboot"}', [], []]]).checkin({ agentKey: 'a', cmdKey: 'c', getKeys: [], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
     expect(r).toEqual({ limited: false, first: true, command: '{"command":"reboot"}', gets: [], prev: null });
@@ -87,5 +100,20 @@ describe('UpstashStore wire shapes', () => {
     })) as unknown as typeof fetch;
     const s = new UpstashStore(new Redis({ url: 'https://x.upstash.io', token: 't', automaticDeserialization: false, retry: false, signal: () => AbortSignal.timeout(50) }));
     await expect(s.get('k')).rejects.toThrow();
+  });
+});
+
+describe('healthTick', () => {
+  it('runs one script with ttl, temperature and throttled flag', async () => {
+    const calls: unknown[][] = [];
+    const redis = { eval: async (...a: unknown[]) => { calls.push(a); return 1; } } as never;
+    const { UpstashStore } = await import('../upstash');
+    const store = new UpstashStore(redis);
+    await store.healthTick('t:x:dev:d:h:2026-12-03T10:health', { tempC: 48.2, throttled: true }, 90000);
+    await store.healthTick('k', { tempC: null, throttled: false }, 10);
+    expect(calls[0][1]).toEqual(['t:x:dev:d:h:2026-12-03T10:health']);
+    expect(calls[0][2]).toEqual(['90000', '48.2', '1']);
+    expect(calls[1][2]).toEqual(['10', '', '0']);
+    expect(String(calls[0][0])).toContain('HINCRBYFLOAT');
   });
 });

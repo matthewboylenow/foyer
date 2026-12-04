@@ -22,6 +22,7 @@ import {
   ChevronUp,
   Zap,
   Globe,
+  Wrench,
 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
@@ -271,6 +272,17 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
     }
   }
 
+  async function deviceConfig(deviceId: string, patch: { maintenance?: boolean; cec?: { enabled: boolean; on?: string; off?: string } }) {
+    const res = await fetch(`/api/devices/${deviceId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
+    if (!res.ok) {
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      toast.error(d.error ?? 'Could not save');
+      return;
+    }
+    toast.success(patch.maintenance !== undefined ? (patch.maintenance ? 'Maintenance mode on: alerts for this screen are off' : 'Maintenance mode off') : patch.cec?.enabled ? `CEC on: TV on at ${patch.cec.on}, off at ${patch.cec.off} (takes effect on the next check-in)` : 'CEC off');
+    // The status poll picks the new config up on its next pass.
+  }
+
   async function revokeDevice(deviceId: string, name: string) {
     if (!confirm(`Revoke "${name}"? Its credentials stop working immediately. Re-enrol it to bring it back.`)) return;
     try {
@@ -351,6 +363,7 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
           onDeviceCommand={sendDeviceCommand}
           onDeviceRotate={rotateDevice}
           onDeviceRevoke={revokeDevice}
+          onDeviceConfig={deviceConfig}
           onEnrollExisting={enrollExisting}
           onSetHardware={setHardware}
         />
@@ -458,6 +471,7 @@ function DisplayCard({
   onDeviceCommand,
   onDeviceRotate,
   onDeviceRevoke,
+  onDeviceConfig,
   onEnrollExisting,
   onSetHardware,
 }: {
@@ -473,6 +487,7 @@ function DisplayCard({
   onDeviceCommand: (deviceId: string, command: AgentCommand, args?: Record<string, string>) => void;
   onDeviceRotate: (deviceId: string) => void;
   onDeviceRevoke: (deviceId: string, name: string) => void;
+  onDeviceConfig: (deviceId: string, patch: { maintenance?: boolean; cec?: { enabled: boolean; on?: string; off?: string } }) => void;
   onEnrollExisting: (displayId: string) => void;
   onSetHardware: (id: string, hardware: 'optisigns' | 'browser') => void;
 }) {
@@ -840,7 +855,7 @@ function DisplayCard({
           </div>
 
           {status?.devices && status.devices.length > 0 && (
-            <DeviceList devices={status.devices} now={now} onCommand={onDeviceCommand} onRotate={onDeviceRotate} onRevoke={onDeviceRevoke} />
+            <DeviceList devices={status.devices} now={now} onCommand={onDeviceCommand} onRotate={onDeviceRotate} onRevoke={onDeviceRevoke} onConfig={onDeviceConfig} />
           )}
 
           {/* History strip */}
@@ -985,25 +1000,36 @@ function DeviceList({
   onCommand,
   onRotate,
   onRevoke,
+  onConfig,
 }: {
   devices: DeviceStatus[];
   now: number;
   onCommand: (deviceId: string, command: AgentCommand, args?: Record<string, string>) => void;
   onRotate: (deviceId: string) => void;
   onRevoke: (deviceId: string, name: string) => void;
+  onConfig: (deviceId: string, patch: { maintenance?: boolean; cec?: { enabled: boolean; on?: string; off?: string } }) => void;
 }) {
+  const [openTimeline, setOpenTimeline] = useState<string | null>(null);
   return (
     <div className="mt-4 border-t border-navy/10 pt-3 space-y-3">
       {devices.map((dv) => {
         const info = dv.info;
         const online = dv.status === 'online';
         const last = dv.commands[0];
+        const maintenance = dv.config?.maintenance === true;
+        const cec = dv.config?.cec;
+        const wifiBad = info?.linkType === 'wifi' && (info.lossPct ?? 0) > 5;
         return (
           <div key={dv.id} className="text-sm">
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <div className="flex items-center gap-2 min-w-0">
                 <span className={`size-2 rounded-full shrink-0 ${online ? 'bg-emerald-500' : 'bg-rust'}`} />
                 <span className="font-medium text-navy truncate">{dv.name}</span>
+                {maintenance && (
+                  <span className="text-[10px] uppercase tracking-widest font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800" title="Maintenance: alerts for this screen are off">
+                    <Wrench size={10} className="inline -mt-0.5 mr-1" /> maintenance
+                  </span>
+                )}
                 <span className="text-xs text-navy/50">
                   {dv.kind === 'pi' ? 'Raspberry Pi' : 'browser'}
                   {dv.hostname ? ` · ${dv.hostname}` : ''}
@@ -1051,6 +1077,24 @@ function DeviceList({
                     <option value="180">180°</option>
                     <option value="270">270°</option>
                   </select>
+                  <Button variant={maintenance ? 'default' : 'ghost'} size="sm" onClick={() => onConfig(dv.id, { maintenance: !maintenance })} title={maintenance ? 'Maintenance mode is on: alerts for this screen are off. Click to end it.' : 'Maintenance mode: silence alerts while you work on this screen'} className={maintenance ? 'bg-amber-600 hover:bg-amber-700 text-white' : ''}>
+                    <Wrench className="w-3.5 h-3.5 mr-1" /> {maintenance ? 'End maintenance' : 'Maintenance'}
+                  </Button>
+                  {dv.kind === 'pi' && <Button
+                    variant="ghost"
+                    size="sm"
+                    title="Turn the TV on and off by schedule over HDMI-CEC (optional; off by default; needs cec-utils on the Pi, included in new installs)"
+                    onClick={() => {
+                      const v = window.prompt('TV on/off times over HDMI-CEC, as HH:MM-HH:MM (for example 06:00-23:00). Leave empty to turn CEC off. Needs cec-utils on the Pi (new installs have it; older Pis: sudo apt install cec-utils).', cec?.enabled ? `${cec.on}-${cec.off}` : '');
+                      if (v === null) return;
+                      const m = /^\s*(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\s*$/.exec(v);
+                      if (!v.trim()) onConfig(dv.id, { cec: { enabled: false } });
+                      else if (m) onConfig(dv.id, { cec: { enabled: true, on: m[1].padStart(5, '0'), off: m[2].padStart(5, '0') } });
+                      else toast.error('Use HH:MM-HH:MM, like 06:00-23:00');
+                    }}
+                  >
+                    CEC{cec?.enabled ? ' on' : ''}
+                  </Button>}
                   <Button variant="ghost" size="sm" onClick={() => onRotate(dv.id)} disabled={!online} title="Issue new credentials over the device's own channel (key version +1)">
                     Rotate keys
                   </Button>
@@ -1065,9 +1109,23 @@ function DeviceList({
                 {info.linkType && (
                   <span>
                     {info.linkType === 'ethernet' ? 'Ethernet' : info.linkType === 'wifi' ? `Wi-Fi${info.ssid ? ` ${info.ssid}` : ''}${info.signalDbm !== undefined ? ` ${info.signalDbm} dBm` : ''}` : 'network'}
-                    {info.lossPct !== undefined && info.lossPct > 0 ? ` · ${info.lossPct}% loss` : ''}
+                    {info.lossPct !== undefined && info.lossPct > 0 ? <span className={wifiBad ? 'text-rust font-medium' : ''}>{` · ${info.lossPct}% loss${wifiBad ? ' (Wi-Fi unreliable)' : ''}`}</span> : ''}
                     {info.gatewayMs !== undefined ? ` · ${Math.round(info.gatewayMs)} ms gateway` : ''}
                     {info.foyerMs !== undefined ? ` · ${Math.round(info.foyerMs)} ms to Foyer` : ''}
+                    {info.dnsMs !== undefined ? ` · DNS ${Math.round(info.dnsMs)} ms` : ''}
+                  </span>
+                )}
+                {cec?.enabled && (
+                  <span title="HDMI-CEC: TV on/off by schedule">
+                    CEC {cec.on}–{cec.off}
+                    {info.cecLastAction ? ` · last ${info.cecLastAction} ${info.cecLastOk === false ? `failed${info.cecError ? ` (${info.cecError})` : ''}` : 'ok'}${info.cecLastAt ? ` ${ago(info.cecLastAt, now)}` : ''}` : ''}
+                  </span>
+                )}
+                {dv.health && (
+                  <span title={`UTC day ${dv.health.day} (midnight to midnight UTC, written each evening)`}>
+                    {dv.health.day.slice(5)} (UTC) {dv.health.uptimePct !== null ? `${dv.health.uptimePct}% up` : ''}
+                    {dv.health.tempMaxC !== null ? ` · max ${Math.round(dv.health.tempMaxC)}°C` : ''}
+                    {dv.health.throttledMin > 0 ? ` · throttled ${dv.health.throttledMin} min` : ''}
                   </span>
                 )}
                 {info.ip && <span className="font-mono">{info.ip}</span>}
@@ -1087,6 +1145,26 @@ function DeviceList({
                 {last.finishedAt ? ` ${ago(last.finishedAt, now)}` : last.receivedAt ? ` (received ${ago(last.receivedAt, now)})` : last.deliveredAt ? ` (delivered ${ago(last.deliveredAt, now)})` : ` (queued ${ago(last.issuedAt, now)})`}
                 {last.result ? ` · ${last.result}` : ''}
                 {last.by ? ` · by ${last.by}` : ''}
+                {dv.commands.length > 1 && (
+                  <button type="button" className="ml-2 underline underline-offset-2 hover:text-navy" onClick={() => setOpenTimeline(openTimeline === dv.id ? null : dv.id)}>
+                    {openTimeline === dv.id ? 'hide' : `${dv.commands.length - 1} more`}
+                  </button>
+                )}
+                {openTimeline === dv.id && (
+                  <ul className="mt-1 space-y-0.5 border-l border-navy/10 pl-2">
+                    {dv.commands.slice(1).map((c) => (
+                      <li key={c.id}>
+                        <span className="text-navy">{c.type}</span> {COMMAND_STATE_LABEL[c.state] ?? c.state}
+                        {' · queued '}{new Date(c.issuedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                        {c.deliveredAt ? ` → delivered ${new Date(c.deliveredAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}` : ''}
+                        {c.receivedAt ? ` → received ${new Date(c.receivedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}` : ''}
+                        {c.finishedAt ? ` → ${c.state} ${new Date(c.finishedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}` : ''}
+                        {c.result ? ` · ${c.result}` : ''}
+                        {c.by ? ` · by ${c.by}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
           </div>

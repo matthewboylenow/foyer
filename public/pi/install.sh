@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Foyer kiosk installer for Raspberry Pi (v2.2)
+# Foyer kiosk installer for Raspberry Pi (v2.3)
 # ==========================================
 #
 # Turns a Raspberry Pi running Raspberry Pi OS 64-bit (Lite or Desktop,
@@ -113,7 +113,7 @@ say "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # Chromium is "chromium" on Trixie and "chromium-browser" on Bookworm.
-apt-get install -y -qq --no-install-recommends curl jq wlr-randr grim iw >/dev/null || true
+apt-get install -y -qq --no-install-recommends curl jq wlr-randr grim iw cec-utils >/dev/null || true
 apt-get install -y -qq --no-install-recommends chromium >/dev/null 2>&1 \
   || apt-get install -y -qq --no-install-recommends chromium-browser >/dev/null
 # X11 fallbacks (harmless if the session is Wayland).
@@ -437,6 +437,36 @@ if [[ -x /usr/local/bin/foyer-media-server.py ]]; then
   systemctl enable --now foyer-media.service >/dev/null 2>&1 || true
   systemctl restart foyer-media.service >/dev/null 2>&1 || true
 fi
+
+# Optional HDMI-CEC (off until enabled on the dashboard): its own timer,
+# never in the kiosk or agent path.
+if [[ ! -x /usr/local/bin/foyer-cec.sh ]]; then
+  if curl -fsSL "$FOYER_URL/pi/foyer-cec.sh" -o /usr/local/bin/.foyer-cec.sh.new; then
+    chmod 0755 /usr/local/bin/.foyer-cec.sh.new && mv -f /usr/local/bin/.foyer-cec.sh.new /usr/local/bin/foyer-cec.sh
+  fi
+fi
+cat > /etc/systemd/system/foyer-cec.service <<'EOF'
+[Unit]
+Description=Foyer HDMI-CEC (TV on/off by schedule, optional)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/foyer-cec.sh
+EOF
+cat > /etc/systemd/system/foyer-cec.timer <<'EOF'
+[Unit]
+Description=Run the Foyer CEC check every minute
+
+[Timer]
+OnBootSec=90s
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+[[ -x /usr/local/bin/foyer-cec.sh ]] && systemctl enable --now foyer-cec.timer >/dev/null 2>&1 || true
 
 cat > /etc/systemd/system/foyer-agent.service <<'EOF'
 [Unit]

@@ -1,5 +1,5 @@
 import { Redis } from '@upstash/redis';
-import type { BeatRequest, BeatResult, CheckinRequest, CheckinResult, Fields, LiveStore } from './store';
+import type { BeatRequest, BeatResult, CheckinRequest, CheckinResult, Fields, HealthTick, LiveStore } from './store';
 
 /**
  * Upstash Redis over its REST API: no connection pool, one HTTP call per
@@ -68,12 +68,36 @@ local reload = redis.call('GETDEL', KEYS[2])
 return {0, prev, reload and 1 or 0, gets}
 `;
 
+// Shared by CHECKIN_SCRIPT and HEALTH_SCRIPT: fold one check-in into an
+// hourly health hash. EXPIRE comes right after the first write so a script
+// that errors later can never leave a key without a TTL.
+// (key, ttl, tempC ('' = none), throttled ('1'/'0'))
+const HEALTH_FOLD = `
+local function fold(key, ttl, temp, thr)
+  redis.call('HINCRBY', key, 'beats', 1)
+  redis.call('EXPIRE', key, tonumber(ttl))
+  if temp ~= '' then
+    local t = tonumber(temp)
+    redis.call('HINCRBYFLOAT', key, 'tempSum', temp)
+    redis.call('HINCRBY', key, 'tempN', 1)
+    local mx = redis.call('HGET', key, 'tempMax')
+    if not mx or tonumber(mx) < t then redis.call('HSET', key, 'tempMax', temp) end
+  end
+  if thr == '1' then redis.call('HINCRBY', key, 'throttled', 1) end
+end
+`;
+
 /**
  * One command per agent check-in. KEYS: agent hash, command key, then keys
- * to GET. ARGV: now, min interval ms, info json, ttl seconds. Returns
+ * to GET, then (when ARGV[5] is '1') the hourly health hash last. ARGV:
+ * now, min interval ms, info json, ttl seconds, health flag, health ttl,
+ * tempC ('' = none), throttled ('1'/'0'). Returns
  * [limited, first, command, gets, prevPairs].
  */
-const CHECKIN_SCRIPT = `
+const CHECKIN_SCRIPT = HEALTH_FOLD + `
+local nkeys = #KEYS
+local healthKey
+if ARGV[5] == '1' then healthKey = KEYS[nkeys]; nkeys = nkeys - 1 end
 local prev = redis.call('HGETALL', KEYS[1])
 local now = tonumber(ARGV[1])
 local prevSeen
@@ -81,15 +105,26 @@ for i = 1, #prev, 2 do
   if prev[i] == 'lastSeen' then prevSeen = tonumber(prev[i+1]) end
 end
 local gets = {}
-for i = 3, #KEYS do gets[#gets+1] = redis.call('GET', KEYS[i]) end
+for i = 3, nkeys do gets[#gets+1] = redis.call('GET', KEYS[i]) end
 if prevSeen and (now - prevSeen) < tonumber(ARGV[2]) then
   return {1, 0, false, gets, prev}
 end
 redis.call('HSET', KEYS[1], 'lastSeen', ARGV[1], 'info', ARGV[3])
 redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
+if healthKey then fold(healthKey, ARGV[6], ARGV[7], ARGV[8]) end
 local cmd = redis.call('GETDEL', KEYS[2])
 return {0, (#prev == 0) and 1 or 0, cmd, gets, prev}
 `;
+
+// KEYS[1] hourly hash. ARGV: ttl, tempC ('' = none), throttled ('1'/'0').
+const HEALTH_SCRIPT = HEALTH_FOLD + `
+fold(KEYS[1], ARGV[1], ARGV[2], ARGV[3])
+return 1
+`;
+
+function healthArgs(tick: HealthTick): [string, string] {
+  return [tick.tempC !== null && Number.isFinite(tick.tempC) ? String(tick.tempC) : '', tick.throttled ? '1' : '0'];
+}
 
 export class UpstashStore implements LiveStore {
   readonly name = 'upstash';
@@ -169,10 +204,11 @@ export class UpstashStore implements LiveStore {
     };
   }
   async checkin(req: CheckinRequest): Promise<CheckinResult> {
+    const h = req.health;
     const r = (await this.redis.eval(
       CHECKIN_SCRIPT,
-      [req.agentKey, req.cmdKey, ...req.getKeys],
-      [String(req.now), String(req.minIntervalMs), req.info, String(req.ttlSec)],
+      [req.agentKey, req.cmdKey, ...req.getKeys, ...(h ? [h.key] : [])],
+      [String(req.now), String(req.minIntervalMs), req.info, String(req.ttlSec), h ? '1' : '0', String(h?.ttlSec ?? 0), ...(h ? healthArgs(h.tick) : ['', '0'])],
     )) as unknown[];
     const [limited, first, command, gets, prev] = r;
     return {
@@ -182,6 +218,9 @@ export class UpstashStore implements LiveStore {
       gets: (Array.isArray(gets) ? gets : []).map(str),
       prev: pairsToFields(prev),
     };
+  }
+  async healthTick(key: string, tick: HealthTick, ttlSec: number) {
+    await this.redis.eval(HEALTH_SCRIPT, [key], [String(ttlSec), ...healthArgs(tick)]);
   }
   async listAppend(key: string, value: string, max: number, ttlSec: number) {
     const p = this.redis.pipeline();

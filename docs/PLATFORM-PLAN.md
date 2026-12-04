@@ -158,7 +158,7 @@ Keys (all prefixed by tenant):
 |---|---|---|---|
 | `dev:<deviceId>:live` | hash | 24 h | lastBeat, slideId, slideSince, viewport, activeVersion, cachedVersion, lastSyncAt, playerVersion |
 | `dev:<deviceId>:agent` | hash | 24 h | vitals: link type, SSID, signal, ip, tailscaleIp, cpuTemp, disk, mem, uptime, throttled, agentVersion, rotation, resolution, chromium, mediaStore (files, bytes, verified, downloading, free) |
-| `dev:<deviceId>:hourly` | list (24 entries) | 25 h | hourly summary of vitals and beat counts |
+| `dev:<deviceId>:h:<YYYY-MM-DDTHH>:health` | hash (one per hour) | 48 h | hourly summary of vitals and beat counts |
 | `dev:<deviceId>:cmd` | list | items carry `expiresAt` | command ids in order |
 | `cmd:<cmdId>` | hash | 24 h after terminal state | type, args, by, issuedAt, expiresAt, state, deliveredAt, receivedAt, finishedAt, result, attempt |
 | `t:<tenantId>:pub` | string | none (10 min sentinel before first publish) | `{snapshotId, publishedAt, publishedBy, reason, settingsUpdatedAt, boundaries[]}` |
@@ -284,7 +284,7 @@ release as a redirect to the current manifest.
   closed, alert sent, rollup due, pointer repair).
 - Daily rollup: one `device_health_days` row per device per day (uptime
   %, beats, mean/max temperature, throttled minutes, offline minutes,
-  commands). Hourly detail stays in Redis for 25 hours.
+  commands). Hourly detail stays in Redis for 48 hours.
 - Error reports: rate limited (20 per device per hour) and written to Neon
   because they must survive.
 
@@ -467,7 +467,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-03): PR 1 to PR 5 merged and in production; PR 6 open.
+Status (2026-12-03): PR 1 to PR 6 merged and in production; PR 7 open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
@@ -539,8 +539,17 @@ Status (2026-12-03): PR 1 to PR 5 merged and in production; PR 6 open.
   Display groups and bulk assignment stay in PR 8.
 
 **Priority 5: device management**
-- PR 7 `dashboard-v2`: the full card, command timeline, maintenance mode,
-  debounced alerts, diagnostics, activation confirmation, CEC option.
+- PR 7 `dashboard-v2`: `PATCH /api/devices/<id>` (maintenance, CEC
+  schedule) carried to the Pi in the check-in reply and kept in
+  `local.env`; agent 2.3.0 reports DNS time and the CEC timer's result;
+  `foyer-cec.sh` + timer (in the signed release; `cec-utils` installed);
+  maintenance silences a display's alerts; recovery emails wait five
+  minutes and skip bounces; a screen flapping three or more times an hour
+  gets one summary an hour; hourly health hashes (`healthTick`, Lua on
+  Upstash) rolled up daily into `device_health_days` (migration 0019) and
+  shown as yesterday's line on the card; command timeline; Wi-Fi loss
+  flag. Activation confirmation shipped in PR 3. The optional idle slide
+  for maintenance mode is deferred.
 
 **Priority 6: usability**
 - PR 8 `groups-and-bulk`: display groups, bulk assignment, preview
