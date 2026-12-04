@@ -108,7 +108,7 @@ helpers in `lib/live/state.ts`, never raw keys.
 ## Device telemetry
 
 Per-minute device health goes into hourly hashes in the live store
-(`healthTick`, 25 h TTL); the daily rollup writes one `device_health_days`
+(`healthTick`, 48 h TTL); the daily rollup writes one `device_health_days`
 row per device. Do not write per-check-in telemetry to Neon. Device
 settings the admin changes (maintenance, CEC) live in `devices.config`,
 reach the Pi in the check-in reply, and are kept on the Pi in

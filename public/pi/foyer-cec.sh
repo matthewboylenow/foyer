@@ -18,8 +18,17 @@ action=""
 [[ "$now" == "${FOYER_CEC_ON:-}" ]] && action="on"
 [[ "$now" == "${FOYER_CEC_OFF:-}" ]] && action="standby"
 [[ -z "$action" ]] && exit 0
-command -v cec-client >/dev/null || { echo '{"error":"cec-client missing"}' > "$VAR/cec.state"; exit 0; }
-ok=false
-if echo "$action 0" | timeout 10 cec-client -s -d 1 >/dev/null 2>&1; then ok=true; fi
-printf '{"cecLastAction":"%s","cecLastAt":"%s","cecLastOk":%s}\n' "$action" "$(date -Is)" "$ok" > "$VAR/cec.state.tmp" && mv -f "$VAR/cec.state.tmp" "$VAR/cec.state"
+# Pis installed before 2.3 were updated without apt, so cec-client may be
+# missing: report that as a failed switch (the card shows why).
+ok=false; err=""
+if ! command -v cec-client >/dev/null; then
+  err="cec-client missing: sudo apt install cec-utils"
+elif echo "$action 0" | timeout 10 cec-client -s -d 1 >/dev/null 2>&1; then
+  ok=true
+else
+  err="cec-client failed or timed out (no CEC adapter, or the TV ignores CEC)"
+fi
+jq -cn --arg a "$action" --arg at "$(date -Is)" --argjson ok "$ok" --arg err "$err" \
+  '{cecLastAction: $a, cecLastAt: $at, cecLastOk: $ok} + (if $err == "" then {} else {cecError: $err} end)' \
+  > "$VAR/cec.state.tmp" 2>/dev/null && mv -f "$VAR/cec.state.tmp" "$VAR/cec.state"
 exit 0

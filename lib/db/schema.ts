@@ -154,8 +154,8 @@ export const devices = pgTable('devices', {
 
 /**
  * One row per device per day: the durable summary of the hourly health
- * detail the live store keeps for 25 hours (beats, temperature, throttling).
- * Written once a day by the cron; the only telemetry that reaches Neon.
+ * detail the live store keeps for 48 hours (beats, temperature, throttling).
+ * Written once a day by the cron; the only per-minute telemetry that reaches Neon. display_id has no FK on purpose: rows go with the device (cascade), not the display.
  */
 export const deviceHealthDays = pgTable('device_health_days', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -691,6 +691,8 @@ export type AgentInfo = {
   cecLastAction?: 'on' | 'standby';
   cecLastAt?: string;
   cecLastOk?: boolean;
+  /** Why the last CEC switch failed (for example cec-client missing). */
+  cecError?: string;
   /** Set by the server: the public address the check-in came from. */
   remoteIp?: string;
 };

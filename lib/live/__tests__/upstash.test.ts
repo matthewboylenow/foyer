@@ -66,6 +66,19 @@ describe('UpstashStore wire shapes', () => {
     expect(await store([[0, [], 0, []]]).beat({ liveKey: 'l', reloadKey: 'r', getKeys: [], now: 6, slideId: null, viewport: null, deviceId: null, activeVersion: null, minIntervalMs: 0, ttlSec: 86400 })).toMatchObject({ limited: false, prev: null });
   });
 
+  it('checkin passes the health hash as the last key, flagged in ARGV', async () => {
+    const calls: unknown[][] = [];
+    const redis = { eval: async (...a: unknown[]) => { calls.push(a); return [0, 1, null, ['g'], []]; } } as never;
+    const store = new UpstashStore(redis);
+    const r = await store.checkin({ agentKey: 'a', cmdKey: 'c', getKeys: ['k1'], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400, health: { key: 'h', tick: { tempC: 48.2, throttled: true }, ttlSec: 172800 } });
+    expect(calls[0][1]).toEqual(['a', 'c', 'k1', 'h']);
+    expect(calls[0][2]).toEqual(['1', '0', '{}', '86400', '1', '172800', '48.2', '1']);
+    expect(r.gets).toEqual(['g']);
+    await store.checkin({ agentKey: 'a', cmdKey: 'c', getKeys: ['k1'], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
+    expect(calls[1][1]).toEqual(['a', 'c', 'k1']);
+    expect(calls[1][2]).toEqual(['1', '0', '{}', '86400', '0', '0', '', '0']);
+  });
+
   it('checkin decodes first contact and the command', async () => {
     const r = await store([[0, 1, '{"command":"reboot"}', [], []]]).checkin({ agentKey: 'a', cmdKey: 'c', getKeys: [], now: 1, info: '{}', minIntervalMs: 0, ttlSec: 86400 });
     expect(r).toEqual({ limited: false, first: true, command: '{"command":"reboot"}', gets: [], prev: null });

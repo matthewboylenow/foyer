@@ -56,6 +56,15 @@ export interface CheckinRequest {
   info: string;
   minIntervalMs: number;
   ttlSec: number;
+  /** Folded into the same round trip on Redis; one command per check-in. */
+  health?: CheckinHealth;
+}
+
+export interface CheckinHealth {
+  /** Hourly health hash to fold this check-in into (not when rate-limited). */
+  key: string;
+  tick: HealthTick;
+  ttlSec: number;
 }
 
 export interface CheckinResult {
@@ -208,6 +217,7 @@ export class MemoryStore implements LiveStore {
       return { limited: true, first: false, command: null, gets, prev };
     }
     await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
+    if (req.health) await this.healthTick(req.health.key, req.health.tick, req.health.ttlSec);
     const command = await this.getdel(req.cmdKey);
     return { limited: false, first: !prev, command, gets, prev };
   }

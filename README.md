@@ -353,14 +353,16 @@ the alert list if one is offline or still missing files.
 Maintenance (alerts for that screen are off while you work on it; a wrench
 shows), CEC (optional: the TV is switched on and off by schedule over
 HDMI-CEC from its own timer, never from the player; the line shows the last
-result), the command timeline, and yesterday's health (uptime, maximum
-temperature, throttled minutes) from a daily rollup. A Wi-Fi screen losing
+result; it needs `cec-utils`, which new installs include and older Pis get
+with `sudo apt install cec-utils`; try it on one Pi first, since some TVs
+ignore CEC), the command timeline, and the previous UTC day's health
+(uptime, maximum temperature, throttled minutes) from a daily rollup. A Wi-Fi screen losing
 more than 5 % of pings is flagged. Offline alerts are debounced: the "back
 online" email waits until a screen has stayed back for five minutes, and a
 screen bouncing three or more times in an hour gets one summary email an
 hour instead of one per bounce. Hourly health detail lives in the live
-store for 25 hours; one row per device per day reaches Neon
-(`device_health_days`), the only telemetry that does.
+store for 48 hours; one row per device per day reaches Neon
+(`device_health_days`), the only per-minute telemetry that does (error reports and agent-version changes are per event).
 
 **Manifests and the pointer.** `t:<tenant>:pub` in the live store is the
 only thing that says which snapshot the screens are on; if it is ever lost

@@ -2,6 +2,7 @@ import type { HealthHour } from './store';
 import { live } from './index';
 import type { DisplayViewport } from '@/lib/db/schema';
 import type { AgentInfo, AgentCommand } from '@/lib/db/schema';
+import { isThrottledNow } from '@/lib/monitoring';
 
 /**
  * Typed access to the live store. Every key is scoped by tenant first
@@ -296,6 +297,8 @@ export interface DeviceCheckinResult {
  *  previous hash comes back in the same reply. The command queue is
  *  separate (lib/devices/commands.ts), so the script's command slot is
  *  unused here. */
+export const HEALTH_HOUR_TTL_SEC = 48 * 3600;
+
 export async function checkinDevice(scope: DeviceScope, info: AgentInfo, now = new Date()): Promise<DeviceCheckinResult> {
   const r = await live().checkin({
     agentKey: k.devAgent(scope),
@@ -305,15 +308,17 @@ export async function checkinDevice(scope: DeviceScope, info: AgentInfo, now = n
     info: JSON.stringify({ ...info, displayId: scope.displayId }),
     minIntervalMs: MIN_BEAT_INTERVAL_MS,
     ttlSec: DAY,
+    // Hourly health detail, folded into the same command (not when
+    // rate-limited). 48 h TTL: the daily rollup may run any time the next
+    // day and must still see yesterday's first hour. Only the "now" bits
+    // of the throttle flags count; "since boot" bits stay set for days.
+    health: {
+      key: k.devHealth(scope, now.toISOString().slice(0, 13)),
+      tick: { tempC: typeof info.cpuTempC === 'number' ? info.cpuTempC : null, throttled: isThrottledNow(info.throttled) },
+      ttlSec: HEALTH_HOUR_TTL_SEC,
+    },
   });
   const prev = parseAgent(r.prev);
-  if (!r.limited) {
-    // Hourly health detail (25 h TTL); the daily rollup turns it into one Neon row.
-    const throttled = typeof info.throttled === 'string' && /^0x0*[1-9a-f]/i.test(info.throttled);
-    void live()
-      .healthTick(k.devHealth(scope, now.toISOString().slice(0, 13)), { tempC: typeof info.cpuTempC === 'number' ? info.cpuTempC : null, throttled }, 25 * 3600)
-      .catch(() => {});
-  }
   return { limited: r.limited, first: r.first, storedAgentVersion: prev?.info.agentVersion ?? null };
 }
 

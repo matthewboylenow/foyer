@@ -227,13 +227,14 @@ if [[ -n "$gateway" ]]; then
   gateway_ms="$(echo "$pg" | awk -F'/' '/rtt|round-trip/{print $5}')"
 fi
 foyer_host="$(echo "$FOYER_URL" | sed -E 's#^https?://##; s#/.*##')"
-foyer_ms="$(ping -c 3 -i 0.2 -W 2 "$foyer_host" 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')"
-tailscale_ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"
-# DNS: how long the resolver takes for Foyer's host (ms).
+# DNS first, before ping has warmed the resolver cache for the same name:
+# how long the resolver takes for Foyer's host (ms).
 dns_ms=""
 if command -v getent >/dev/null; then
   t0=$(date +%s%3N); getent hosts "$foyer_host" >/dev/null 2>&1 && dns_ms=$(( $(date +%s%3N) - t0 ))
 fi
+foyer_ms="$(ping -c 3 -i 0.2 -W 2 "$foyer_host" 2>/dev/null | awk -F'/' '/rtt|round-trip/{print $5}')"
+tailscale_ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"
 resolution_v=""
 if command -v wlr-randr >/dev/null; then
   user_uid="$(id -u "$FOYER_USER" 2>/dev/null || echo 1000)"
@@ -260,7 +261,7 @@ payload="$(jq -n \
 
 # The CEC timer's last result rides along (see foyer-cec.sh).
 if [[ -s "$VAR/cec.state" ]]; then
-  payload="$(jq -cn --argjson p "$payload" --slurpfile c "$VAR/cec.state" '$p + ($c[0] | {cecLastAction, cecLastAt, cecLastOk} | with_entries(select(.value != null)))' 2>/dev/null || echo "$payload")"
+  payload="$(jq -cn --argjson p "$payload" --slurpfile c "$VAR/cec.state" '$p + ($c[0] | {cecLastAction, cecLastAt, cecLastOk, cecError} | with_entries(select(.value != null)))' 2>/dev/null || echo "$payload")"
 fi
 
 # Media store state rides along (see sync_media).
@@ -383,6 +384,8 @@ apply_rotation() {
 set_local() {
   # set_local KEY VALUE — upsert into local.env (settings that survive updates).
   touch "$ETC/local.env"
+  # Unchanged value: no write (the SD card is not rewritten every minute).
+  grep -qxF "$1=$2" "$ETC/local.env" && return 0
   if grep -q "^$1=" "$ETC/local.env"; then sed -i "s|^$1=.*|$1=$2|" "$ETC/local.env"; else echo "$1=$2" >> "$ETC/local.env"; fi
 }
 

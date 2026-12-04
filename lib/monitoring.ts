@@ -177,6 +177,43 @@ export function formatDuration(sec: number): string {
  * a person can act on. Bits 0–3 are "now", 16–19 are "since boot".
  * https://www.raspberrypi.com/documentation/computers/os.html#get_throttled
  */
+/** Is the Pi throttled, capped or under-voltage right now? Bits 0-3 of
+ *  vcgencmd get_throttled; bits 16-19 ("since boot") are ignored. */
+export function isThrottledNow(raw: string | undefined | null): boolean {
+  if (!raw) return false;
+  const value = parseInt(String(raw).replace(/^throttled=/, ''), 16);
+  return Number.isFinite(value) && (value & 0xf) !== 0;
+}
+
+/** Summarise 24 hourly health hashes into one day. Pure, so it is tested.
+ *  Hours are UTC; beats are one per check-in (a minute), so beats out of
+ *  1440 is the day's uptime. In degraded mode (Redis down, Neon fallback)
+ *  the hourly hash takes at most one beat per five minutes, so such an hour
+ *  under-counts; the trade is a few Neon writes an hour instead of sixty. */
+export function summariseHealthHours(hours: ({ beats?: string; tempSum?: string; tempN?: string; tempMax?: string; throttled?: string } | null)[]): {
+  beats: number; uptimePct: number; tempMeanC: number | null; tempMaxC: number | null; throttledMin: number; offlineMin: number;
+} {
+  let beats = 0, tempSum = 0, tempN = 0, tempMax: number | null = null, throttled = 0;
+  for (const h of hours) {
+    if (!h) continue;
+    beats += Number(h.beats ?? 0);
+    tempSum += Number(h.tempSum ?? 0);
+    tempN += Number(h.tempN ?? 0);
+    const mx = h.tempMax !== undefined ? Number(h.tempMax) : NaN;
+    if (Number.isFinite(mx)) tempMax = tempMax === null ? mx : Math.max(tempMax, mx);
+    throttled += Number(h.throttled ?? 0);
+  }
+  const expected = 24 * 60;
+  const uptimePct = Math.min(100, Math.round((beats / expected) * 1000) / 10);
+  return {
+    beats, uptimePct,
+    tempMeanC: tempN > 0 ? Math.round((tempSum / tempN) * 10) / 10 : null,
+    tempMaxC: tempMax,
+    throttledMin: throttled,
+    offlineMin: Math.max(0, expected - beats),
+  };
+}
+
 export function decodeThrottled(raw: string | undefined | null): string[] {
   if (!raw) return [];
   const value = parseInt(raw.replace(/^throttled=/, ''), 16);

@@ -158,7 +158,7 @@ Keys (all prefixed by tenant):
 |---|---|---|---|
 | `dev:<deviceId>:live` | hash | 24 h | lastBeat, slideId, slideSince, viewport, activeVersion, cachedVersion, lastSyncAt, playerVersion |
 | `dev:<deviceId>:agent` | hash | 24 h | vitals: link type, SSID, signal, ip, tailscaleIp, cpuTemp, disk, mem, uptime, throttled, agentVersion, rotation, resolution, chromium, mediaStore (files, bytes, verified, downloading, free) |
-| `dev:<deviceId>:hourly` | list (24 entries) | 25 h | hourly summary of vitals and beat counts |
+| `dev:<deviceId>:h:<YYYY-MM-DDTHH>:health` | hash (one per hour) | 48 h | hourly summary of vitals and beat counts |
 | `dev:<deviceId>:cmd` | list | items carry `expiresAt` | command ids in order |
 | `cmd:<cmdId>` | hash | 24 h after terminal state | type, args, by, issuedAt, expiresAt, state, deliveredAt, receivedAt, finishedAt, result, attempt |
 | `t:<tenantId>:pub` | string | none (10 min sentinel before first publish) | `{snapshotId, publishedAt, publishedBy, reason, settingsUpdatedAt, boundaries[]}` |
@@ -284,7 +284,7 @@ release as a redirect to the current manifest.
   closed, alert sent, rollup due, pointer repair).
 - Daily rollup: one `device_health_days` row per device per day (uptime
   %, beats, mean/max temperature, throttled minutes, offline minutes,
-  commands). Hourly detail stays in Redis for 25 hours.
+  commands). Hourly detail stays in Redis for 48 hours.
 - Error reports: rate limited (20 per device per hour) and written to Neon
   because they must survive.
 

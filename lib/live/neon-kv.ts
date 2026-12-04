@@ -154,6 +154,7 @@ export class NeonKvStore implements LiveStore {
     const last = Number(prev?.lastSeen);
     if (Number.isFinite(last) && req.now - last < req.minIntervalMs) return { limited: true, first: false, command: null, gets, prev };
     await this.hset(req.agentKey, { lastSeen: String(req.now), info: req.info }, req.ttlSec);
+    if (req.health) await this.healthTick(req.health.key, req.health.tick, req.health.ttlSec);
     const command = await this.getdel(req.cmdKey);
     return { limited: false, first: !prev, command, gets, prev };
   }

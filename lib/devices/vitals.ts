@@ -51,6 +51,7 @@ export function sanitizeAgentInfo(body: Record<string, unknown>): AgentInfo {
     cecLastAction: (() => { const v = str('cecLastAction', 16); return v === 'on' || v === 'standby' ? v : undefined; })(),
     cecLastAt: (() => { const v = str('cecLastAt', 40); return v && !Number.isNaN(Date.parse(v)) ? v : undefined; })(),
     cecLastOk: bool('cecLastOk'),
+    cecError: str('cecError', 80),
     // remoteIp is set by the server, never taken from the body.
   };
   return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as AgentInfo;

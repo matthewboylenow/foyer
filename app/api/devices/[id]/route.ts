@@ -5,7 +5,8 @@ import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 import { logAudit } from '@/lib/auth/session';
 import { invalidateDeviceCache } from '@/lib/devices/auth';
-import { forgetDevice } from '@/lib/live/state';
+import { forgetDevice, uncache } from '@/lib/live/state';
+import { MAINTENANCE_CACHE } from '@/lib/fleet';
 import type { DeviceConfig } from '@/lib/db/schema';
 
 /**
@@ -57,7 +58,8 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   if (!tenant) return Response.json({ error: 'Not found' }, { status: 404 });
   const device = await db.query.devices.findFirst({ where: and(eq(devices.id, id), eq(devices.tenantId, tenant.id)) });
   if (!device) return Response.json({ error: 'Not found' }, { status: 404 });
-  const body = (await req.json().catch(() => ({}))) as { maintenance?: unknown; cec?: unknown };
+  const raw = (await req.json().catch(() => ({}))) as unknown;
+  const body = (raw && typeof raw === 'object' ? raw : {}) as { maintenance?: unknown; cec?: unknown };
   const config: DeviceConfig = { ...device.config };
   if ('maintenance' in body) config.maintenance = body.maintenance === true;
   if ('cec' in body) {
@@ -73,6 +75,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   }
   const [updated] = await db.update(devices).set({ config }).where(eq(devices.id, id)).returning();
   await invalidateDeviceCache(id);
+  if ('maintenance' in body) await uncache('global', MAINTENANCE_CACHE);
   await logAudit({
     tenantId: tenant.id,
     userId: session?.user?.id,

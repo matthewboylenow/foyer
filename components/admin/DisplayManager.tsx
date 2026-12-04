@@ -1080,12 +1080,12 @@ function DeviceList({
                   <Button variant={maintenance ? 'default' : 'ghost'} size="sm" onClick={() => onConfig(dv.id, { maintenance: !maintenance })} title={maintenance ? 'Maintenance mode is on: alerts for this screen are off. Click to end it.' : 'Maintenance mode: silence alerts while you work on this screen'} className={maintenance ? 'bg-amber-600 hover:bg-amber-700 text-white' : ''}>
                     <Wrench className="w-3.5 h-3.5 mr-1" /> {maintenance ? 'End maintenance' : 'Maintenance'}
                   </Button>
-                  <Button
+                  {dv.kind === 'pi' && <Button
                     variant="ghost"
                     size="sm"
-                    title="Turn the TV on and off by schedule over HDMI-CEC (optional; off by default)"
+                    title="Turn the TV on and off by schedule over HDMI-CEC (optional; off by default; needs cec-utils on the Pi, included in new installs)"
                     onClick={() => {
-                      const v = window.prompt('TV on/off times over HDMI-CEC, as HH:MM-HH:MM (for example 06:00-23:00). Leave empty to turn CEC off.', cec?.enabled ? `${cec.on}-${cec.off}` : '');
+                      const v = window.prompt('TV on/off times over HDMI-CEC, as HH:MM-HH:MM (for example 06:00-23:00). Leave empty to turn CEC off. Needs cec-utils on the Pi (new installs have it; older Pis: sudo apt install cec-utils).', cec?.enabled ? `${cec.on}-${cec.off}` : '');
                       if (v === null) return;
                       const m = /^\s*(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})\s*$/.exec(v);
                       if (!v.trim()) onConfig(dv.id, { cec: { enabled: false } });
@@ -1094,7 +1094,7 @@ function DeviceList({
                     }}
                   >
                     CEC{cec?.enabled ? ' on' : ''}
-                  </Button>
+                  </Button>}
                   <Button variant="ghost" size="sm" onClick={() => onRotate(dv.id)} disabled={!online} title="Issue new credentials over the device's own channel (key version +1)">
                     Rotate keys
                   </Button>
@@ -1118,12 +1118,12 @@ function DeviceList({
                 {cec?.enabled && (
                   <span title="HDMI-CEC: TV on/off by schedule">
                     CEC {cec.on}–{cec.off}
-                    {info.cecLastAction ? ` · last ${info.cecLastAction} ${info.cecLastOk === false ? 'failed' : 'ok'}${info.cecLastAt ? ` ${ago(info.cecLastAt, now)}` : ''}` : ''}
+                    {info.cecLastAction ? ` · last ${info.cecLastAction} ${info.cecLastOk === false ? `failed${info.cecError ? ` (${info.cecError})` : ''}` : 'ok'}${info.cecLastAt ? ` ${ago(info.cecLastAt, now)}` : ''}` : ''}
                   </span>
                 )}
                 {dv.health && (
-                  <span title={`Yesterday (${dv.health.day})`}>
-                    yesterday {dv.health.uptimePct !== null ? `${dv.health.uptimePct}% up` : ''}
+                  <span title={`UTC day ${dv.health.day} (midnight to midnight UTC, written each evening)`}>
+                    {dv.health.day.slice(5)} (UTC) {dv.health.uptimePct !== null ? `${dv.health.uptimePct}% up` : ''}
                     {dv.health.tempMaxC !== null ? ` · max ${Math.round(dv.health.tempMaxC)}°C` : ''}
                     {dv.health.throttledMin > 0 ? ` · throttled ${dv.health.throttledMin} min` : ''}
                   </span>
