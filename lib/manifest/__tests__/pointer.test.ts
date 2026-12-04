@@ -91,6 +91,10 @@ describe('publication pointer', () => {
     expect(versionOf(versionDocFor(display, { ...pub, groups: { g1: [display.id] } }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, groups: { g1: ['someone-else'] } }, new Date()))).toBe(base);
     expect(versionDocFor(display, { ...pub, groups: { g2: [display.id], g1: [display.id] } }, new Date()).groups).toBe('g1,g2');
+    // The override winner is chosen through the display's groups.
+    const ov = { id: 'o', priority: 50, targetDisplays: ['g1'], startAt: null, endAt: null, endedAt: null, recurrence: null, createdAt: '2026-12-01T00:00:00.000Z' };
+    expect(versionDocFor(display, { ...pub, overrides: [ov], overridesVersion: 'v', groups: { g1: [display.id] } }, new Date()).overrideId).toBe('o');
+    expect(versionDocFor(display, { ...pub, overrides: [ov], overridesVersion: 'v', groups: { g1: ['someone-else'] } }, new Date()).overrideId).toBe('');
     // Overrides and a display's default web page are inputs too.
     expect(versionOf(versionDocFor(display, { ...pub, overridesVersion: 'o1' }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor({ ...display, defaultContent: { kind: 'url', url: 'https://x' } }, pub, new Date()))).not.toBe(base);

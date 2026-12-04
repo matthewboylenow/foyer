@@ -42,7 +42,7 @@ export function DisplayGroups({ groups: initial, displays }: { groups: TargetGro
   }
 
   async function remove(g: TargetGroup) {
-    if (!confirm(`Delete the group "${g.name}"? Slides and overrides aimed at it keep their other screens.`)) return;
+    if (!confirm(`Delete the group "${g.name}"? Slides and overrides aimed at it keep their other screens; one aimed only at this group will show nowhere until you re-aim it.`)) return;
     const res = await fetch(`/api/display-groups/${g.id}`, { method: 'DELETE' });
     if (!res.ok) return toast.error('Could not delete the group');
     setGroups((prev) => prev.filter((x) => x.id !== g.id));

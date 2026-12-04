@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { idsForDisplay, targetsInclude, expandTargets, targetsOverlap, groupMapOf } from '../targets';
+import { idsForDisplay, targetsInclude, expandTargets, targetsOverlap, groupMapOf, withoutTarget, cleanTargets } from '../targets';
 
 const groups = { g1: ['d1', 'd2'], g2: ['d2', 'd3'] };
 
@@ -36,5 +36,18 @@ describe('display groups: target resolution', () => {
   it('the group map is canonical: sorted ids, deduplicated sorted members', () => {
     expect(groupMapOf([{ id: 'b', displayIds: ['y', 'x', 'x'] }, { id: 'a', displayIds: [] }])).toEqual({ a: [], b: ['x', 'y'] });
     expect(Object.keys(groupMapOf([{ id: 'b', displayIds: [] }, { id: 'a', displayIds: [] }]))).toEqual(['a', 'b']);
+  });
+
+  it('removing a target never widens: the last one stays as a dangling id', () => {
+    expect(withoutTarget(['g1', 'd3'], 'g1')).toEqual(['d3']);
+    expect(withoutTarget(['g1'], 'g1')).toBeNull();
+    expect(withoutTarget(['d1'], 'g1')).toBeNull();
+    expect(withoutTarget([], 'g1')).toBeNull();
+  });
+
+  it('request targets are filtered to known ids and deduplicated', () => {
+    expect(cleanTargets(['d1', 'd1', 'g1', '', 'nope', 7, null], ['d1', 'g1'])).toEqual(['d1', 'g1']);
+    expect(cleanTargets(null, ['d1'])).toEqual([]);
+    expect(cleanTargets('d1', ['d1'])).toEqual([]);
   });
 });

@@ -9,6 +9,12 @@ const D1 = '11111111-1111-4111-8111-111111111111';
 const D2 = '22222222-2222-4222-8222-222222222222';
 
 describe('parseOverrideInput', () => {
+  it('accepts group ids as targets and deduplicates', () => {
+    const r = parseOverrideInput({ name: 'G', kind: 'url', url: 'https://example.org/x', targetDisplays: ['grp', 'grp', D1, 'nope'] }, [D1, 'grp']);
+    expect(typeof r).not.toBe('string');
+    if (typeof r !== 'string') expect(r.targetDisplays).toEqual(['grp', D1]);
+  });
+
   it('accepts a slides override and normalises priority, targets and dates', () => {
     const r = parseOverrideInput({ name: '  Mission  ', kind: 'slides', slideIds: [D1, D1, 'junk'], targetDisplays: [D2, 'nope'], priority: '75', startAt: '2026-12-24T22:00:00Z', endAt: '2026-12-25T06:00:00Z' }, [D1, D2]);
     expect(r).toMatchObject({ name: 'Mission', kind: 'slides', content: { kind: 'slides', slideIds: [D1] }, targetDisplays: [D2], priority: 75, active: true, recurrence: null });

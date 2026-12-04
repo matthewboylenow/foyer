@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import { cleanTargets, targetIdsFor } from '@/lib/displays/groups';
 import { db } from '@/lib/db/client';
 import { afterSlideWrite } from '@/lib/overrides/store';
 import { slides } from '@/lib/db/schema';
@@ -73,7 +74,7 @@ export async function POST(req: Request) {
       pin: pin === 'start' || pin === 'end' ? pin : null,
       durationOverrideSec: durationOverrideSec ?? null,
       collectionId: collectionId ?? null,
-      targetDisplays: targetDisplays ?? [],
+      targetDisplays: cleanTargets(targetDisplays, await targetIdsFor(tenant.id)),
       createdBy: session?.user?.email ?? null,
       updatedBy: session?.user?.email ?? null,
     })

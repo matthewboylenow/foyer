@@ -77,7 +77,9 @@ override winner resolve targets through them, so a membership change
 changes what a screen shows within a heartbeat. Any group write ends with
 `touchPubOverrides(tenantId)` (which refreshes the live fields: overrides,
 time zone, groups). Deleting a group or a display strips its id from every
-target (`forgetTargetId`); a slide left with no targets shows everywhere.
+target that keeps another one (`forgetTargetId`); a slide or override aimed
+only at the deleted id keeps the dangling id and so shows nowhere, because
+an empty list means every screen and a delete must never widen reach.
 Pure resolution helpers are in `lib/displays/targets.ts` (edge-safe); the
 Neon reads in `lib/displays/groups.ts`.
 

@@ -60,3 +60,20 @@ export function groupMapOf(rows: Pick<DisplayGroup, 'id' | 'displayIds'>[]): Gro
   return out;
 }
 
+/** The target list without `id`; unchanged (null) when nothing would be
+ *  left, because an empty list means *every* screen and a delete must
+ *  never widen what a slide or override reaches. The dangling id simply
+ *  matches nothing ("a removed screen" in the admin). */
+export function withoutTarget(targets: readonly string[] | null | undefined, id: string): string[] | null {
+  const t = targets ?? [];
+  if (!t.includes(id)) return null;
+  const rest = t.filter((x) => x !== id);
+  return rest.length === 0 ? null : rest;
+}
+
+/** A target list from a request body: strings among `allowed` (this
+ *  tenant's display and group ids), deduplicated; anything else is dropped. */
+export function cleanTargets(raw: unknown, allowed: readonly string[]): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((x): x is string => typeof x === 'string' && allowed.includes(x)))];
+}

@@ -683,6 +683,7 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
   const [{ next }] = await db.select({ next: min(overrides.startAt) }).from(overrides).where(and(eq(overrides.active, true), gt(overrides.startAt, now)));
   await live().set('global:nextOverrideStart', next ? String(new Date(next).getTime()) : '', 7 * 24 * 3600).catch(() => {});
   let sent = 0;
+  const groupMaps = new Map<string, ReturnType<typeof groupMapFor>>();
   for (const o of soon) {
     const startsIn = new Date(o.startAt as Date).getTime() - now.getTime();
     const win = windows.find((w) => startsIn <= w.ms && startsIn > w.ms - 10 * 60_000);
@@ -690,7 +691,8 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
     const claimKey = `t:${o.tenantId}:evalert:${o.id}:${win.label}`;
     if (await live().get(claimKey)) continue;
     // Targets may name groups; null means every display.
-    const targeted = expandTargets(o.targetDisplays as string[], await groupMapFor(o.tenantId));
+    if (!groupMaps.has(o.tenantId)) groupMaps.set(o.tenantId, groupMapFor(o.tenantId));
+    const targeted = expandTargets(o.targetDisplays as string[], await groupMaps.get(o.tenantId)!);
     const rows = await db.query.devices.findMany({ where: eq(devices.tenantId, o.tenantId) });
     // Screens in maintenance are expected to be down and are not reported.
     const relevant = rows.filter((dv) => dv.kind === 'pi' && !dv.config?.maintenance && (targeted === null || targeted.has(dv.displayId)));

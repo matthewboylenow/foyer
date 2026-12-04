@@ -38,7 +38,8 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
 }
 
 /** DELETE /api/display-groups/<id> — the group goes; slides and overrides that
- *  named it keep their other targets (a slide left with none shows everywhere). */
+ *  named it keep their other targets, and one that named only this group keeps
+ *  the dangling id (it then shows nowhere until re-aimed; a delete never widens). */
 export async function DELETE(_req: Request, { params }: { params: Promise<{ id: string }> }) {
   const g = await gate();
   if ('error' in g) return g.error;
