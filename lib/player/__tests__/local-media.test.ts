@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
-import { localMediaMap, remapResolved, _resetLocalMediaProbe } from '../local-media';
+import { localMediaMap, remapResolved, _resetLocalMediaProbe, isLocalMediaUrl, isLocalMediaRequest, localMediaFailed } from '../local-media';
 
 const entries = [
   { url: '/media/a.mp4', sha256: 'a'.repeat(64), bytes: 10, ext: 'mp4' },
@@ -32,5 +32,23 @@ describe('local media store', () => {
     expect(f).toHaveBeenCalledTimes(1);
     const slides = [{ id: 's', resolvedMedia: { bgImageUrl: '/media/b.jpg' } }];
     expect(remapResolved(slides, new Map())).toBe(slides);
+  });
+
+  it('recognises local URLs, also wrapped by the image optimizer', () => {
+    const local = 'http://127.0.0.1:8787/' + 'b'.repeat(64) + '.jpg';
+    expect(isLocalMediaUrl(local)).toBe(true);
+    expect(isLocalMediaUrl('/media/b.jpg')).toBe(false);
+    expect(isLocalMediaUrl('http://127.0.0.1:9999/x.jpg')).toBe(false);
+    expect(isLocalMediaRequest(`/_next/image?url=${encodeURIComponent(local)}&w=1080&q=75`)).toBe(true);
+    expect(isLocalMediaRequest(`https://foyer.example/_next/image?url=${encodeURIComponent('/media/b.jpg')}&w=1080&q=75`)).toBe(false);
+    expect(isLocalMediaRequest(undefined)).toBe(false);
+  });
+
+  it('a failed local file turns the store off for a while; URLs go back to the CDN', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ready: ['b'.repeat(64)], missing: [] }), { status: 200 })));
+    expect((await localMediaMap(entries)).size).toBe(1);
+    expect(localMediaFailed()).toBe(true);
+    expect((await localMediaMap(entries)).size).toBe(0); // negative TTL: no probe, no map
+    expect(localMediaFailed()).toBe(false); // already off
   });
 });

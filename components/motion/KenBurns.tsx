@@ -1,4 +1,5 @@
 import Image from 'next/image';
+import { isLocalMediaUrl } from '@/lib/player/local-media';
 
 interface KenBurnsProps {
   src: string;
@@ -24,7 +25,9 @@ export function KenBurns({ src, alt = '', duration = 20000, className }: KenBurn
       >
         {/* sizes="100vw" is load-bearing: Player's prewarm builds the same
             srcset via getImageProps so the warmed URL matches this render. */}
-        <Image src={src} alt={alt} fill sizes="100vw" className="object-cover" priority />
+        {/* A file from the Pi's own store is shown as is: the optimizer runs
+            on Vercel and cannot fetch 127.0.0.1 on the Pi. */}
+        <Image src={src} alt={alt} fill sizes="100vw" className="object-cover" priority unoptimized={isLocalMediaUrl(src)} />
       </div>
     </div>
   );

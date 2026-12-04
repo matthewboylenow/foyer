@@ -38,6 +38,38 @@ async function probe(): Promise<boolean> {
   return present;
 }
 
+/** Is this a URL the Pi's own media server serves? Such a URL must reach
+ *  the browser as is: never through next/image (the optimizer runs on
+ *  Vercel, which cannot reach 127.0.0.1 on the Pi) and never through the
+ *  service worker. */
+export function isLocalMediaUrl(url: string | null | undefined): boolean {
+  return typeof url === 'string' && url.startsWith(`${LOCAL}/`);
+}
+
+/** Did a failed resource request involve the local store, directly or
+ *  wrapped by the image optimizer (`/_next/image?url=http%3A%2F%2F127.0.0.1…`)? */
+export function isLocalMediaRequest(url: string | null | undefined): boolean {
+  if (typeof url !== 'string') return false;
+  if (isLocalMediaUrl(url)) return true;
+  try {
+    const u = new URL(url, 'https://x.invalid');
+    const inner = u.searchParams.get('url');
+    return inner !== null && isLocalMediaUrl(inner);
+  } catch {
+    return false;
+  }
+}
+
+/** A local file failed to load although the store said it was ready: stop
+ *  using the store for NEGATIVE_TTL_MS so slides play from the CDN instead
+ *  of being skipped. Returns false when the store was not in use. */
+export function localMediaFailed(): boolean {
+  if (present !== true) return false;
+  present = false;
+  probedAt = Date.now();
+  return true;
+}
+
 /** For testing. */
 export function _resetLocalMediaProbe(): void {
   present = null;
