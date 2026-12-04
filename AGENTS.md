@@ -93,7 +93,14 @@ Media rows carry `sha256` and `bytes`; the manifest lists them with an
 URL whose bytes can change. Every file under `public/pi/` that a device
 installs must be in `RELEASE_FILES` (`lib/devices/release.ts`), and any
 change to one of them needs an `AGENT_VERSION` bump. The player maps CDN URLs to local ones in
-`lib/player/local-media.ts`; everything else keeps using the CDN URL.
+`lib/player/local-media.ts`; everything else keeps using the CDN URL. A
+local URL (`http://127.0.0.1:8787/…`) must reach the browser untouched:
+any `next/image` that can show one sets `unoptimized` for it
+(`isLocalMediaUrl`), because the optimizer runs on Vercel and cannot fetch
+the Pi; the service worker never handles it. If a local file fails to load
+the player turns the store off (`localMediaFailed`) and re-maps the
+playlist to the CDN in place rather than skipping the slide; the store is
+tried again at the next playlist change or reload.
 
 ## What the player must survive
 

@@ -10,7 +10,7 @@ import { ManifestTheme } from './ManifestTheme';
 import type { ManifestTheme as Theme } from '@/lib/manifest/build';
 import { precacheMedia } from '@/lib/player/sw-client';
 import { mediaUrlsOf } from '@/lib/player/media';
-import { localMediaMap, remapResolved, type ManifestMediaEntry } from '@/lib/player/local-media';
+import { localMediaMap, remapResolved, isLocalMediaUrl, isLocalMediaRequest, localMediaFailed, type ManifestMediaEntry } from '@/lib/player/local-media';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
@@ -179,6 +179,9 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   const holdRef = useRef<{ version: string | null; until: number } | null>(null);
   const refetchingRef = useRef(false);
   const watchdogMissesRef = useRef(0);
+  // The last playlist response shown (network or cache), so slides can be
+  // re-mapped (local store ↔ CDN) without a fetch.
+  const lastDataRef = useRef<ApiResponse | null>(null);
   // Mirror of `slides` for callbacks that shouldn't re-subscribe on change.
   const slidesRef = useRef<PlayerSlide[]>([]);
   slidesRef.current = slides;
@@ -256,6 +259,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
             quietRef.current = data.quietHours ?? null;
             setTheme(data.theme ?? null);
             setOrientation(data.orientation);
+            lastDataRef.current = data;
             const shown = await forScreen(data);
             setSlides(shown);
             setPool(buildShuffledPool(shown));
@@ -273,6 +277,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         quietRef.current = cached.quietHours ?? null;
         setTheme(cached.theme ?? null);
         setOrientation(cached.orientation);
+        lastDataRef.current = cached;
         const shown = await forScreen(cached);
         setSlides(shown);
         setPool(buildShuffledPool(shown));
@@ -329,6 +334,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       // Orientation can change live if the admin flips a display; update
       // immediately so subsequent renders use the new aspect / templates.
       setOrientation((prev) => (data.orientation !== prev ? data.orientation : prev));
+      lastDataRef.current = data;
       if (slidesHaveChanged(slidesRef.current, data.slides)) {
         queuedSlidesRef.current = await forScreen(data);
       }
@@ -387,7 +393,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     const bgUrl = next?.resolvedMedia?.bgImageUrl;
     if (bgUrl) {
       // Must mirror KenBurns' <Image fill sizes="100vw"> exactly.
-      const { props } = getImageProps({ src: bgUrl, alt: '', fill: true, sizes: '100vw' });
+      const { props } = getImageProps({ src: bgUrl, alt: '', fill: true, sizes: '100vw', unoptimized: isLocalMediaUrl(bgUrl) });
       warm({ src: props.src, srcSet: props.srcSet, sizes: props.sizes });
     }
 
@@ -442,6 +448,28 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     (url: string, slideId: string | null) => {
       const id = slideId ?? currentSlideIdRef.current;
       if (!id || id === FALLBACK_SLIDE.id) return;
+      // A file from the Pi's own store failed: the CDN copy is still good,
+      // so stop using the store for a while and re-map instead of skipping
+      // the slide. Nothing is banned.
+      if (isLocalMediaRequest(url)) {
+        if (localMediaFailed()) {
+          reportError({ source: 'player', message: 'Local media failed to load; playing from the CDN until the next playlist change or reload', displayId, slideId: id, context: { url } });
+          const last = lastDataRef.current;
+          if (last) {
+            void forScreen(last).then((shown) => {
+              // Patch in place, by id: order, length and the current index
+              // are kept (no jump to another slide), bans stay filtered,
+              // and a queued playlist is re-mapped rather than dropped.
+              const byId = new Map(shown.map((s) => [s.id, s]));
+              const remap = (list: PlayerSlide[]) => list.map((s) => byId.get(s.id) ?? s);
+              setSlides((prev) => remap(prev));
+              setPool((prev) => remap(prev));
+              if (queuedSlidesRef.current) queuedSlidesRef.current = remap(queuedSlidesRef.current);
+            });
+          }
+        }
+        return;
+      }
       reportError({ source: 'player', message: 'Slide media failed to load; slide skipped for 30 minutes', displayId, slideId: id, context: { url } });
       banSlide(id, 30 * 60_000);
     },
@@ -561,6 +589,14 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       return filtered.length > 0 ? filtered : prev;
     });
   }, [bannedIds]);
+
+  // A pool that shrank under the index (the last slide of the loop was
+  // banned) would otherwise render nothing and never advance again: the
+  // slide frame's timer dies with it and the screen stays black until the
+  // nightly reload. Wrap to the start instead.
+  useEffect(() => {
+    if (pool.length > 0 && currentIndex >= pool.length) setCurrentIndex(0);
+  }, [pool.length, currentIndex]);
 
   // Unique bg-video URLs across the pool — passed to BgVideoStack so each
   // is mounted exactly once and persists across slide rotations. Without
