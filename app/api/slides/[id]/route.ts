@@ -38,8 +38,10 @@ export async function PATCH(
   // Tenant isolation: an admin may only touch their own tenant's slides.
   if (!existing || !tenant || existing.tenantId !== tenant.id) return Response.json({ error: 'Not found' }, { status: 404 });
   if ('targetDisplays' in body) {
-    // Display and group ids of this tenant only; anything else is dropped.
-    body.targetDisplays = cleanTargets(body.targetDisplays, await targetIdsFor(tenant.id));
+    // Display and group ids of this tenant only, plus whatever the row
+    // already names (a dangling id from a deleted screen stays, so an
+    // unrelated edit never widens the slide to every screen).
+    body.targetDisplays = cleanTargets(body.targetDisplays, [...(await targetIdsFor(tenant.id)), ...((existing.targetDisplays as string[]) ?? [])]);
   }
 
   const updateData: Record<string, unknown> = {
