@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import { listGroups } from '@/lib/displays/groups';
 import { getCurrentTenant } from '@/lib/tenant';
 import { db } from '@/lib/db/client';
 import { displays } from '@/lib/db/schema';
@@ -11,12 +12,13 @@ export const dynamic = 'force-dynamic';
 export default async function OverridesPage() {
   const tenant = await getCurrentTenant();
   if (!tenant) return null;
-  const [rows, displayRows, slideRows, collections, zone] = await Promise.all([
+  const [rows, displayRows, slideRows, collections, zone, groupRows] = await Promise.all([
     listOverrides(tenant.id),
     db.query.displays.findMany({ where: eq(displays.tenantId, tenant.id), columns: { id: true, name: true } }),
     getSlidesByTenant(tenant.id),
     getCollectionsByTenant(tenant.id),
     tenantZone(tenant.id),
+    listGroups(tenant.id),
   ]);
   return (
     <div>
@@ -31,6 +33,7 @@ export default async function OverridesPage() {
       <OverridesManager
         initial={rows.map(serialize)}
         displays={displayRows}
+        groups={groupRows.map((g) => ({ id: g.id, name: g.name, displayIds: g.displayIds as string[] }))}
         slides={slideRows.map((s) => ({ id: s.id, title: s.title, templateType: s.templateType, active: s.active }))}
         collections={collections.map((c) => ({ id: c.id, name: c.name }))}
         zone={zone}

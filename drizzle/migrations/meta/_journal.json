@@ -141,6 +141,13 @@
       "when": 1796350000000,
       "tag": "0019_device_health_days",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796400000000,
+      "tag": "0020_display_groups",
+      "breakpoints": true
     }
   ]
 }

@@ -349,6 +349,16 @@ playlist. The site must allow being framed by this app
 the cron checks every Raspberry Pi it targets 24 h and 2 h ahead and emails
 the alert list if one is offline or still missing files.
 
+**Display groups and bulk assignment.** Displays → Groups names a set of
+screens ("Lobby TVs"). A slide or an override can then be aimed at the
+group instead of ticking the same screens each time; a group follows its
+members as they change, within a minute and without a publish. On the
+Slides page, select several slides and "Show on…" puts them on the same
+screens or groups in one step. In the editor, "side by side" shows the
+vertical and horizontal versions together; on a display's card, "preview
+at this size" opens the slide on screen in a window the size that TV
+reports.
+
 **Device management.** Each Raspberry Pi's line on the Displays page has
 Maintenance (alerts for that screen are off while you work on it; a wrench
 shows), CEC (optional: the TV is switched on and off by schedule over

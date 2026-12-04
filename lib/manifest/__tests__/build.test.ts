@@ -63,7 +63,14 @@ describe('manifest builder', () => {
     };
   });
 
-  const doc = (over: Record<string, unknown> = {}) => ({ snapshotId: 'snap', displayId: DISPLAY, orientation: 'portrait' as const, active: true, settingsUpdatedAt: 's', boundary: 0, schema: MANIFEST_SCHEMA, quiet: quietSpec(), overrides: '', defaultContent: '', ...over });
+  const doc = (over: Record<string, unknown> = {}) => ({ snapshotId: 'snap', displayId: DISPLAY, orientation: 'portrait' as const, active: true, settingsUpdatedAt: 's', boundary: 0, schema: MANIFEST_SCHEMA, quiet: quietSpec(), overrides: '', overrideId: '', groups: '', defaultContent: '', ...over });
+
+  it('a slide aimed at a group plays on the displays the version document puts in it', async () => {
+    state.snap.slides.push(slide({ id: 'g', targetDisplays: ['grp-1'] }));
+    expect((await buildManifestFromNeon(doc()))!.slides.map((s) => s.id)).toEqual(['a', 'e']);
+    expect((await buildManifestFromNeon(doc({ groups: 'grp-1' })))!.slides.map((s) => s.id)).toEqual(['a', 'e', 'g']);
+    expect((await buildManifestFromNeon(doc({ groups: 'grp-0,grp-1' })))!.slides.map((s) => s.id)).toEqual(['a', 'e', 'g']);
+  });
 
   it('filters by target, activity and schedule at the boundary; resolves media; lists upcoming', async () => {
     const m = await buildManifestFromNeon(doc());

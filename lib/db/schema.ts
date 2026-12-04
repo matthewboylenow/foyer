@@ -231,6 +231,20 @@ export const settings = pgTable('settings', {
  * (lib/overrides). Overrides are live, not staged: saving one changes
  * the screens within a heartbeat.
  */
+/**
+ * A named set of displays ("Lobby TVs"). Slides and overrides may put a
+ * group id in `targetDisplays`; membership is resolved when a manifest
+ * version is computed (lib/displays/groups.ts), never copied into slides.
+ */
+export const displayGroups = pgTable('display_groups', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  tenantId: uuid('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  displayIds: jsonb('display_ids').$type<string[]>().default([]).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [uniqueIndex('display_groups_tenant_name_uq').on(t.tenantId, t.name)]);
+
 export const overrides = pgTable('overrides', {
   id: uuid('id').primaryKey().defaultRandom(),
   tenantId: uuid('tenant_id').notNull().references(() => tenants.id),
@@ -715,6 +729,7 @@ export type AgentCommand = 'reboot' | 'reload' | 'screenshot' | 'update' | 'rota
 // Inferred row types for use throughout the app
 export type Tenant = typeof tenants.$inferSelect;
 export type Display = typeof displays.$inferSelect;
+export type DisplayGroup = typeof displayGroups.$inferSelect;
 export type DisplayEvent = typeof displayEvents.$inferSelect;
 export type PlaylistSnapshot = typeof playlistSnapshots.$inferSelect;
 export type Device = typeof devices.$inferSelect;

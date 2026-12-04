@@ -26,6 +26,7 @@ import {
 } from '@/lib/live/state';
 import { WRITE_BUDGET_MS } from '@/lib/live/neon-kv';
 import { repairPubRecord } from '@/lib/manifest/pointer';
+import { expandTargets, groupMapFor } from '@/lib/displays/groups';
 import { backfillMediaHashes } from '@/lib/media/hash';
 
 /**
@@ -682,16 +683,19 @@ export async function preEventAlerts(now = new Date()): Promise<number> {
   const [{ next }] = await db.select({ next: min(overrides.startAt) }).from(overrides).where(and(eq(overrides.active, true), gt(overrides.startAt, now)));
   await live().set('global:nextOverrideStart', next ? String(new Date(next).getTime()) : '', 7 * 24 * 3600).catch(() => {});
   let sent = 0;
+  const groupMaps = new Map<string, ReturnType<typeof groupMapFor>>();
   for (const o of soon) {
     const startsIn = new Date(o.startAt as Date).getTime() - now.getTime();
     const win = windows.find((w) => startsIn <= w.ms && startsIn > w.ms - 10 * 60_000);
     if (!win) continue;
     const claimKey = `t:${o.tenantId}:evalert:${o.id}:${win.label}`;
     if (await live().get(claimKey)) continue;
-    const targets = (o.targetDisplays as string[]) ?? [];
+    // Targets may name groups; null means every display.
+    if (!groupMaps.has(o.tenantId)) groupMaps.set(o.tenantId, groupMapFor(o.tenantId));
+    const targeted = expandTargets(o.targetDisplays as string[], await groupMaps.get(o.tenantId)!);
     const rows = await db.query.devices.findMany({ where: eq(devices.tenantId, o.tenantId) });
     // Screens in maintenance are expected to be down and are not reported.
-    const relevant = rows.filter((dv) => dv.kind === 'pi' && !dv.config?.maintenance && (targets.length === 0 || targets.includes(dv.displayId)));
+    const relevant = rows.filter((dv) => dv.kind === 'pi' && !dv.config?.maintenance && (targeted === null || targeted.has(dv.displayId)));
     if (relevant.length === 0) continue;
     const lives = await getDeviceLiveMany(relevant.map((dv) => ({ tenantId: dv.tenantId, deviceId: dv.id, displayId: dv.displayId })));
     const notReady = relevant.map((dv, i) => {

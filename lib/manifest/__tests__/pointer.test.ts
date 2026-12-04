@@ -7,6 +7,7 @@ import { live } from '@/lib/live';
 const snapshots: Record<string, { id: string; tenantId: string; publishedAt: Date; publishedBy: string | null; reason: string; slides: unknown[] }> = {};
 const neonCalls: string[] = [];
 const settingsRow = { updatedAt: new Date('2026-12-01T00:00:00Z'), timezone: 'UTC' };
+const groupRows: { id: string; displayIds: string[] }[] = [];
 // The mock resolves the where clause the way pointer.ts builds it: an
 // `eq(playlistSnapshots.id, X)` carries X as its only string param, an
 // `eq(playlistSnapshots.tenantId, T)` carries T. We look at the params.
@@ -36,6 +37,7 @@ vi.mock('@/lib/db/client', () => ({
       settings: { findFirst: async () => { neonCalls.push('settings'); return settingsRow; } },
       overrides: { findMany: async () => [] },
       slides: { findMany: async () => [] },
+      displayGroups: { findMany: async () => { neonCalls.push('groups'); return groupRows; } },
     },
   },
 }));
@@ -84,7 +86,15 @@ describe('publication pointer', () => {
     expect(versionOf(versionDocFor({ ...display, id: '22222222-2222-4222-8222-222222222222' }, pub, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, settingsUpdatedAt: 'b' }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor(display, { ...pub, snapshotId: 's2' }, new Date()))).not.toBe(base);
-    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ schema: MANIFEST_SCHEMA, overrides: '', overrideId: '', defaultContent: '', snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0, quiet: quietSpec() }));
+    expect(canonicalDoc(versionDocFor(display, pub, new Date()))).toBe(JSON.stringify({ schema: MANIFEST_SCHEMA, overrides: '', overrideId: '', groups: '', defaultContent: '', snapshotId: 's1', displayId: display.id, orientation: 'portrait', active: true, settingsUpdatedAt: 'a', boundary: 0, quiet: quietSpec() }));
+    // Group membership is an input (slide targets may name a group); a group the display is not in is not.
+    expect(versionOf(versionDocFor(display, { ...pub, groups: { g1: [display.id] } }, new Date()))).not.toBe(base);
+    expect(versionOf(versionDocFor(display, { ...pub, groups: { g1: ['someone-else'] } }, new Date()))).toBe(base);
+    expect(versionDocFor(display, { ...pub, groups: { g2: [display.id], g1: [display.id] } }, new Date()).groups).toBe('g1,g2');
+    // The override winner is chosen through the display's groups.
+    const ov = { id: 'o', priority: 50, targetDisplays: ['g1'], startAt: null, endAt: null, endedAt: null, recurrence: null, createdAt: '2026-12-01T00:00:00.000Z' };
+    expect(versionDocFor(display, { ...pub, overrides: [ov], overridesVersion: 'v', groups: { g1: [display.id] } }, new Date()).overrideId).toBe('o');
+    expect(versionDocFor(display, { ...pub, overrides: [ov], overridesVersion: 'v', groups: { g1: ['someone-else'] } }, new Date()).overrideId).toBe('');
     // Overrides and a display's default web page are inputs too.
     expect(versionOf(versionDocFor(display, { ...pub, overridesVersion: 'o1' }, new Date()))).not.toBe(base);
     expect(versionOf(versionDocFor({ ...display, defaultContent: { kind: 'url', url: 'https://x' } }, pub, new Date()))).not.toBe(base);

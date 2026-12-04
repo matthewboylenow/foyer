@@ -1,12 +1,13 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { AlertTriangle, Clock, Plus, Square, Trash2, Pencil } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { TargetPicker, describeTargets, type TargetGroup } from './TargetPicker';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import type { OverrideContent, OverrideRecurrence } from '@/lib/db/schema';
@@ -32,6 +33,7 @@ export interface OverrideRow {
 interface Props {
   initial: OverrideRow[];
   displays: { id: string; name: string }[];
+  groups?: TargetGroup[];
   slides: { id: string; title: string; templateType: string; active: boolean }[];
   collections: { id: string; name: string }[];
   zone: string;
@@ -104,14 +106,13 @@ function status(o: OverrideRow, now: number, zone: string): { label: string; ton
   return { label: 'Live now', tone: 'live' };
 }
 
-export function OverridesManager({ initial, displays, slides, collections, zone }: Props) {
+export function OverridesManager({ initial, displays, groups = [], slides, collections, zone }: Props) {
   const router = useRouter();
   const [rows, setRows] = useState(initial);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [emergency, setEmergency] = useState<{ headline: string; body: string; durationMin: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const now = Date.now();
-  const nameOf = useMemo(() => new Map(displays.map((d) => [d.id, d.name])), [displays]);
 
   async function refresh() {
     const res = await fetch('/api/overrides', { cache: 'no-store' });
@@ -287,15 +288,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
           )}
           <div className="space-y-1">
             <Label>Screens</Label>
-            <div className="flex flex-wrap gap-3 text-sm">
-              <label className="flex items-center gap-1"><input type="checkbox" checked={draft.targetDisplays.length === 0} onChange={() => setDraft({ ...draft, targetDisplays: [] })} /> All screens</label>
-              {displays.map((d) => (
-                <label key={d.id} className="flex items-center gap-1">
-                  <input type="checkbox" checked={draft.targetDisplays.includes(d.id)} onChange={(e) => setDraft({ ...draft, targetDisplays: e.target.checked ? [...draft.targetDisplays, d.id] : draft.targetDisplays.filter((x) => x !== d.id) })} />
-                  {d.name}
-                </label>
-              ))}
-            </div>
+            <TargetPicker compact displays={displays} groups={groups} value={draft.targetDisplays} onChange={(targetDisplays) => setDraft({ ...draft, targetDisplays })} />
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1">
@@ -354,7 +347,7 @@ export function OverridesManager({ initial, displays, slides, collections, zone 
                       <p className="text-xs text-navy/60 mt-1">
                         {o.kind === 'url' ? `Web page ${o.content.kind === 'url' ? o.content.url : ''}` : o.kind === 'collection' ? `Collection ${collections.find((c) => c.id === (o.content.kind === 'collection' ? o.content.collectionId : ''))?.name ?? ''}` : `${o.content.kind === 'slides' ? o.content.slideIds.length : 0} slide(s)`}
                         {' · '}
-                        {o.targetDisplays.length === 0 ? 'all screens' : o.targetDisplays.map((id) => nameOf.get(id) ?? '?').join(', ')}
+                        {describeTargets(o.targetDisplays, displays, groups)}
                         {o.recurrence ? ` · ${o.recurrence.days.map((d) => DAYS[d]).join(' ')} ${o.recurrence.start}–${o.recurrence.end}` : ''}
                         {o.startAt || o.endAt ? ` · ${o.startAt ? fmt(o.startAt, zone) : 'now'} → ${o.endAt ? fmt(o.endAt, zone) : 'until ended'}` : ' · until ended'}
                         {o.endedAt ? ` · ended ${fmt(o.endedAt, zone)}` : ''}

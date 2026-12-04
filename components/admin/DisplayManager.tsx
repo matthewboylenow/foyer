@@ -92,9 +92,11 @@ function pct(v: number | null): string {
 
 interface DisplayManagerProps {
   displays: Display[];
+  /** The tenant's display groups, for the chips on each card. */
+  groups?: { id: string; name: string; displayIds: string[] }[];
 }
 
-export function DisplayManager({ displays: initial }: DisplayManagerProps) {
+export function DisplayManager({ displays: initial, groups = [] }: DisplayManagerProps) {
   const [displays, setDisplays] = useState(initial);
   const [status, setStatus] = useState<Record<string, DisplayStatusPayload>>({});
   const [now, setNow] = useState(() => Date.now());
@@ -366,6 +368,7 @@ export function DisplayManager({ displays: initial }: DisplayManagerProps) {
           onDeviceConfig={deviceConfig}
           onEnrollExisting={enrollExisting}
           onSetHardware={setHardware}
+          groups={groups}
         />
       ))}
 
@@ -462,6 +465,7 @@ function DisplayCard({
   display: d,
   status,
   now,
+  groups,
   baseUrl,
   onToggleActive,
   onDefaultContent,
@@ -488,6 +492,7 @@ function DisplayCard({
   onDeviceRotate: (deviceId: string) => void;
   onDeviceRevoke: (deviceId: string, name: string) => void;
   onDeviceConfig: (deviceId: string, patch: { maintenance?: boolean; cec?: { enabled: boolean; on?: string; off?: string } }) => void;
+  groups: { id: string; name: string; displayIds: string[] }[];
   onEnrollExisting: (displayId: string) => void;
   onSetHardware: (id: string, hardware: 'optisigns' | 'browser') => void;
 }) {
@@ -502,6 +507,7 @@ function DisplayCard({
   const previewH = orientation === 'landscape' ? 1080 : 1920;
   const url = `${baseUrl}/display/${d.id}`;
   const currentSlide = status?.currentSlide ?? null;
+  const groupNames = groups.filter((g) => g.displayIds.includes(d.id)).map((g) => g.name);
   const templateConfig = currentSlide ? templates[currentSlide.templateType] : null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const TemplateComponent = templateConfig?.component as React.ComponentType<any> | undefined;
@@ -625,6 +631,11 @@ function DisplayCard({
                     Paused
                   </span>
                 )}
+                {groupNames.map((g) => (
+                  <span key={g} className="text-[10px] uppercase tracking-widest font-semibold px-1.5 py-0.5 rounded bg-navy/5 text-navy/55" title="Display group">
+                    {g}
+                  </span>
+                ))}
               </div>
               <p className="text-sm text-navy/55 mt-1">
                 {d.location ? `${d.location} · ` : ''}
@@ -785,6 +796,23 @@ function DisplayCard({
                   renders at {status.viewport.w}×{status.viewport.h}
                   {status.viewport.dpr !== 1 ? ` @${status.viewport.dpr}×` : ''}
                   {` · canvas scaled ${Math.round(canvasScale(status.viewport, orientation) * 100)}%`}
+                  {currentSlide && (
+                    <>
+                      {' · '}
+                      <button
+                        type="button"
+                        className="underline hover:text-navy"
+                        title="Open the slide on screen now in a window the size this TV reports"
+                        onClick={() => {
+                          const w = Math.min(status.viewport!.w, window.screen.availWidth);
+                          const h = Math.min(status.viewport!.h, window.screen.availHeight);
+                          window.open(`/display/preview?slideId=${currentSlide.id}&orientation=${orientation}`, '_blank', `popup=yes,width=${w},height=${h}`);
+                        }}
+                      >
+                        preview at this size ↗
+                      </button>
+                    </>
+                  )}
                 </span>
               )}
             </Fact>

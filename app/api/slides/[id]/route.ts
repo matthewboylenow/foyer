@@ -8,6 +8,7 @@ import { diffObjects } from '@/lib/diff';
 import { publishPlaylist } from '@/lib/publish';
 import { touchPubOverrides } from '@/lib/manifest/pointer';
 import { afterSlideWrite } from '@/lib/overrides/store';
+import { cleanTargets, targetIdsFor } from '@/lib/displays/groups';
 
 export async function GET(
   _req: Request,
@@ -34,7 +35,14 @@ export async function PATCH(
 
   // Snapshot the existing slide so we can diff its fields vs the update.
   const existing = await db.query.slides.findFirst({ where: eq(slides.id, id) });
-  if (!existing) return Response.json({ error: 'Not found' }, { status: 404 });
+  // Tenant isolation: an admin may only touch their own tenant's slides.
+  if (!existing || !tenant || existing.tenantId !== tenant.id) return Response.json({ error: 'Not found' }, { status: 404 });
+  if ('targetDisplays' in body) {
+    // Display and group ids of this tenant only, plus whatever the row
+    // already names (a dangling id from a deleted screen stays, so an
+    // unrelated edit never widens the slide to every screen).
+    body.targetDisplays = cleanTargets(body.targetDisplays, [...(await targetIdsFor(tenant.id)), ...((existing.targetDisplays as string[]) ?? [])]);
+  }
 
   const updateData: Record<string, unknown> = {
     updatedAt: new Date(),

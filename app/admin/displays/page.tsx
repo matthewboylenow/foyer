@@ -2,14 +2,18 @@ import Link from 'next/link';
 import { getCurrentTenant } from '@/lib/tenant';
 import { getDisplaysByTenant, getSettingsByTenant } from '@/lib/db/queries';
 import { DisplayManager } from '@/components/admin/DisplayManager';
+import { DisplayGroups } from '@/components/admin/DisplayGroups';
+import { listGroups } from '@/lib/displays/groups';
 import { parseEmailList } from '@/lib/monitoring';
 
 export default async function DisplaysPage() {
   const tenant = await getCurrentTenant();
-  const [displays, settings] = await Promise.all([
+  const [displays, settings, groupRows] = await Promise.all([
     tenant ? getDisplaysByTenant(tenant.id) : [],
     tenant ? getSettingsByTenant(tenant.id) : null,
+    tenant ? listGroups(tenant.id) : [],
   ]);
+  const groups = groupRows.map((g) => ({ id: g.id, name: g.name, displayIds: g.displayIds as string[] }));
   const recipients = parseEmailList(settings?.alertEmails);
 
   return (
@@ -32,7 +36,10 @@ export default async function DisplaysPage() {
             : `Downtime alerts go to ${recipients.length} ${recipients.length === 1 ? 'address' : 'addresses'}`}
         </Link>
       </div>
-      <DisplayManager displays={displays} />
+      <div className="mb-4">
+        <DisplayGroups groups={groups} displays={displays.map((d) => ({ id: d.id, name: d.name }))} />
+      </div>
+      <DisplayManager displays={displays} groups={groups} />
     </div>
   );
 }

@@ -1,4 +1,6 @@
 import { eq } from 'drizzle-orm';
+import { forgetTargetId } from '@/lib/displays/groups';
+import { touchPubOverrides } from '@/lib/manifest/pointer';
 import { db } from '@/lib/db/client';
 import { invalidateDisplayCache } from '@/lib/fleet';
 import { forgetDisplay, uncache } from '@/lib/live/state';
@@ -73,6 +75,9 @@ export async function DELETE(
   // deleted device's token keeps working for up to ten minutes.
   const owned = await db.query.devices.findMany({ where: eq(devices.displayId, id), columns: { id: true } });
   await db.delete(displays).where(eq(displays.id, id));
+  // Nothing may keep pointing at it: groups, slide and override targets.
+  await forgetTargetId(existing.tenantId, id).catch((err) => console.error('[displays] forget targets failed', err));
+  await touchPubOverrides(existing.tenantId).catch(() => {});
   await Promise.all([
     invalidateDisplayCache(id),
     uncache('global', 'displays:active'),

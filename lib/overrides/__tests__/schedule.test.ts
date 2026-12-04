@@ -87,6 +87,20 @@ describe('overrides scheduling', () => {
     expect(activeOverrideFor([back], 'd2', NY, new Date('2026-12-09T00:30:00Z'))).toBeNull();
   });
 
+  it('groups: a display answers to its groups; conflicts expand group targets', () => {
+    const g = mk({ id: 'g', targetDisplays: ['grp'], startAt: new Date('2026-12-01T00:00:00Z'), endAt: null });
+    expect(activeOverrideFor([g], ['d1', 'grp'], NY, NOW)?.id).toBe('g');
+    expect(activeOverrideFor([g], 'd1', NY, NOW)).toBeNull();
+    expect(nextOverrideChange([g], ['d1', 'grp'], NY, new Date('2026-11-30T00:00:00Z'))?.toISOString()).toBe('2026-12-01T00:00:00.000Z');
+    const groups = { grp: ['d1', 'd2'] };
+    const onD1 = mk({ id: 'x', targetDisplays: ['d1'], startAt: new Date('2026-12-01T00:00:00Z'), endAt: null });
+    const onD3 = mk({ id: 'y', targetDisplays: ['d3'], startAt: new Date('2026-12-01T00:00:00Z'), endAt: null });
+    expect(conflictsWith(onD1, [g], NY, NOW, groups).map((o) => o.id)).toEqual(['g']);
+    expect(conflictsWith(onD3, [g], NY, NOW, groups)).toEqual([]);
+    // Without the map a group id is just an id nobody else names.
+    expect(conflictsWith(onD1, [g], NY, NOW)).toEqual([]);
+  });
+
   it('conflicts: same priority, overlapping effect, shared target', () => {
     const a = mk({ id: 'a', startAt: new Date('2026-12-24T22:00:00Z'), endAt: new Date('2026-12-25T06:00:00Z') });
     const b = mk({ id: 'b', startAt: new Date('2026-12-25T00:00:00Z'), endAt: new Date('2026-12-26T00:00:00Z') });

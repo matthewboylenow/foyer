@@ -467,7 +467,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-03): PR 1 to PR 6 merged and in production; PR 7 open.
+Status (2026-12-04): PR 1 to PR 7 merged and in production; PR 8 open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
@@ -552,8 +552,15 @@ Status (2026-12-03): PR 1 to PR 6 merged and in production; PR 7 open.
   for maintenance mode is deferred.
 
 **Priority 6: usability**
-- PR 8 `groups-and-bulk`: display groups, bulk assignment, preview
-  improvements.
+- PR 8 `groups-and-bulk`: `display_groups` (migration 0020) with a
+  group map in the publication pointer and the display's group ids in the
+  version document (`MANIFEST_SCHEMA` 4), so slide and override targets
+  may name a group and membership changes apply within a heartbeat;
+  group-aware conflict detection and pre-event alerts; Groups panel on the
+  Displays page, group chips on cards, a shared screen picker in the slide
+  editor and override form, bulk "Show on…" from the slide grid; editor
+  side-by-side preview; "preview at this size" from a display's reported
+  viewport.
 
 ## 7. Remaining architectural concerns (for your decision)
 

@@ -68,6 +68,21 @@ Recurring rules are evaluated in the tenant's `settings.timezone`; never
 in the server's zone. A web page a screen shows is https and never this
 app itself (`checkWebPageUrl`).
 
+**Display groups** (`display_groups`, `lib/displays`): a slide's or
+override's `targetDisplays` may hold group ids as well as display ids
+(UUIDs never collide). Membership is never copied into slides: the pointer
+record carries the tenant's group map, `versionDocFor` puts the display's
+group ids into the version document (`groups`), and the builder and the
+override winner resolve targets through them, so a membership change
+changes what a screen shows within a heartbeat. Any group write ends with
+`touchPubOverrides(tenantId)` (which refreshes the live fields: overrides,
+time zone, groups). Deleting a group or a display strips its id from every
+target that keeps another one (`forgetTargetId`); a slide or override aimed
+only at the deleted id keeps the dangling id and so shows nowhere, because
+an empty list means every screen and a delete must never widen reach.
+Pure resolution helpers are in `lib/displays/targets.ts` (edge-safe); the
+Neon reads in `lib/displays/groups.ts`.
+
 ## Media files
 
 Media rows carry `sha256` and `bytes`; the manifest lists them with an

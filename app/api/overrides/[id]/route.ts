@@ -1,9 +1,7 @@
-import { eq } from 'drizzle-orm';
 import { auth } from '@/lib/auth/config';
 import { getCurrentTenant } from '@/lib/tenant';
 import { logAudit } from '@/lib/auth/session';
-import { db } from '@/lib/db/client';
-import { displays } from '@/lib/db/schema';
+import { targetIdsFor } from '@/lib/displays/groups';
 import { parseOverrideInput, saveOverride, endOverride, deleteOverride, OverrideConflict } from '@/lib/overrides/store';
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -28,8 +26,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     await logAudit({ tenantId: g.tenant.id, userId: g.session?.user?.id, userEmail: g.session?.user?.email ?? undefined, action: 'override.end', targetType: 'override', targetId: id, metadata: { name: row.name } });
     return Response.json(row, { headers: NO_STORE });
   }
-  const ids = (await db.query.displays.findMany({ where: eq(displays.tenantId, g.tenant.id), columns: { id: true } })).map((d) => d.id);
-  const input = parseOverrideInput(body, ids);
+  const input = parseOverrideInput(body, await targetIdsFor(g.tenant.id));
   if (typeof input === 'string') return Response.json({ error: input }, { status: 400 });
   try {
     const row = await saveOverride(g.tenant.id, input, g.session?.user?.email ?? null, id, { revive: body.revive === true });

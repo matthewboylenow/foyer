@@ -10,6 +10,7 @@ import { QUIET_HEARTBEAT_SEC, parseQuietHours } from '@/lib/monitoring';
 import { isWithinSchedule } from '@/lib/publish';
 import { canonicalDoc, versionOf, MANIFEST_SCHEMA, type VersionDoc } from './pointer';
 import { extOf } from '@/lib/media/hash';
+import { targetsInclude } from '@/lib/displays/targets';
 
 /**
  * A manifest is everything one display needs to play: the slides in
@@ -98,11 +99,13 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
 
   let current: Picked[] = [];
   const upcoming: Picked[] = [];
+  // The ids this display answers to: its own and its groups' (from the
+  // version document, so the same version always resolves the same slides).
+  const displayIds = [display.id, ...(doc.groups ? doc.groups.split(',') : [])];
   if (doc.active) {
     for (const s of snap.slides) {
       if (!s.active) continue;
-      const targets = (s.targetDisplays as string[]) ?? [];
-      if (targets.length > 0 && !targets.includes(display.id)) continue;
+      if (!targetsInclude(s.targetDisplays as string[], displayIds)) continue;
       const effective = pickContent(s, orientation);
       if (!effective) continue;
       if (isWithinSchedule(s, at)) current.push({ ...s, _effective: effective });
