@@ -51,4 +51,21 @@ describe('local media store', () => {
     expect((await localMediaMap(entries)).size).toBe(0); // negative TTL: no probe, no map
     expect(localMediaFailed()).toBe(false); // already off
   });
+
+  it('after the negative TTL the store is probed again', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-04T12:00:00Z'));
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ready: ['b'.repeat(64)], missing: [] }), { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      expect((await localMediaMap(entries)).size).toBe(1);
+      localMediaFailed();
+      vi.setSystemTime(new Date('2026-12-04T12:05:00Z'));
+      expect((await localMediaMap(entries)).size).toBe(0);
+      vi.setSystemTime(new Date('2026-12-04T12:11:00Z'));
+      expect((await localMediaMap(entries)).size).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

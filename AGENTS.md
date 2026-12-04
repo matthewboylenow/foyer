@@ -98,8 +98,9 @@ local URL (`http://127.0.0.1:8787/…`) must reach the browser untouched:
 any `next/image` that can show one sets `unoptimized` for it
 (`isLocalMediaUrl`), because the optimizer runs on Vercel and cannot fetch
 the Pi; the service worker never handles it. If a local file fails to load
-the player stops using the store for ten minutes and re-maps to the CDN
-(`localMediaFailed`) rather than skipping the slide.
+the player turns the store off (`localMediaFailed`) and re-maps the
+playlist to the CDN in place rather than skipping the slide; the store is
+tried again at the next playlist change or reload.
 
 ## What the player must survive
 

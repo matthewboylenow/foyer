@@ -453,9 +453,20 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       // the slide. Nothing is banned.
       if (isLocalMediaRequest(url)) {
         if (localMediaFailed()) {
-          reportError({ source: 'player', message: 'Local media failed to load; playing from the CDN for 10 minutes', displayId, slideId: id, context: { url } });
+          reportError({ source: 'player', message: 'Local media failed to load; playing from the CDN until the next playlist change or reload', displayId, slideId: id, context: { url } });
           const last = lastDataRef.current;
-          if (last) void forScreen(last).then((shown) => { queuedSlidesRef.current = null; setSlides(shown); setPool(buildShuffledPool(shown)); });
+          if (last) {
+            void forScreen(last).then((shown) => {
+              // Patch in place, by id: order, length and the current index
+              // are kept (no jump to another slide), bans stay filtered,
+              // and a queued playlist is re-mapped rather than dropped.
+              const byId = new Map(shown.map((s) => [s.id, s]));
+              const remap = (list: PlayerSlide[]) => list.map((s) => byId.get(s.id) ?? s);
+              setSlides((prev) => remap(prev));
+              setPool((prev) => remap(prev));
+              if (queuedSlidesRef.current) queuedSlidesRef.current = remap(queuedSlidesRef.current);
+            });
+          }
         }
         return;
       }
@@ -578,6 +589,14 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       return filtered.length > 0 ? filtered : prev;
     });
   }, [bannedIds]);
+
+  // A pool that shrank under the index (the last slide of the loop was
+  // banned) would otherwise render nothing and never advance again: the
+  // slide frame's timer dies with it and the screen stays black until the
+  // nightly reload. Wrap to the start instead.
+  useEffect(() => {
+    if (pool.length > 0 && currentIndex >= pool.length) setCurrentIndex(0);
+  }, [pool.length, currentIndex]);
 
   // Unique bg-video URLs across the pool — passed to BgVideoStack so each
   // is mounted exactly once and persists across slide rotations. Without
