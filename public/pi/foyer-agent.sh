@@ -108,12 +108,14 @@ sync_media() {
     local full="$murl"; [[ "$murl" == /* ]] && full="$FOYER_URL$murl"
     # https only, unless Foyer itself is plain http (a development server).
     local proto='=https'; [[ "$FOYER_URL" == http://* ]] && proto='=http,https'
-    # A partial file larger than the whole cannot be right: start over.
-    if [[ -f "$f.part" ]] && (( $(stat -c %s "$f.part" 2>/dev/null || echo 0) > bytes )); then rm -f "$f.part"; fi
+    # A partial larger than the whole cannot be right: start over. One that
+    # is already complete (the hash check was interrupted) skips the download.
+    local have_part; have_part="$(stat -c %s "$f.part" 2>/dev/null || echo 0)"
+    if (( bytes > 0 && have_part > bytes )); then rm -f "$f.part"; have_part=0; fi
     # Resumable (-C -): a dropped connection keeps the partial for the next
     # run, which continues where it stopped; only a complete file whose hash
     # is wrong is thrown away. The file is never in place until verified.
-    if curl -fsSL --proto "$proto" --proto-redir "$proto" --max-time 3600 --speed-limit 1024 --speed-time 120 -C - -o "$f.part" "$full" 2>/dev/null; then
+    if (( bytes > 0 && have_part == bytes )) || curl -fsSL --proto "$proto" --proto-redir "$proto" --max-time 3600 --speed-limit 1024 --speed-time 120 -C - -o "$f.part" "$full" 2>/dev/null; then
       if [[ "$(sha256sum "$f.part" | awk '{print $1}')" == "$sha" ]]; then
         chmod 0644 "$f.part"; mv -f "$f.part" "$f"; ready=$((ready + 1))
       else

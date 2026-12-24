@@ -41,6 +41,9 @@ export async function POST(req: Request) {
     pin,
   } = body;
 
+  // A video loop is made by a video override, never authored as a slide.
+  if (templateType === 'video_loop') return Response.json({ error: 'Use a video override for a full-screen video' }, { status: 400 });
+
   // A slide must be authored in at least one orientation. Either content is
   // a populated object, or contentLandscape is. Empty {} = unauthored for
   // that side.

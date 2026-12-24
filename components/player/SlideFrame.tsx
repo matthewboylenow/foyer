@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence, useIsPresent } from 'motion/react';
 
 const ENTER_EASING: [number, number, number, number] = [0.16, 1, 0.3, 1];
@@ -50,11 +50,18 @@ export function SlideFrame({
     return () => el.removeEventListener('error', handler, true);
   }, []);
 
+  // Re-armed after every turn, even when the same slide stays on (a pool of
+  // one), so the player keeps reaching its loop boundary and adopting
+  // queued changes.
+  const [turn, setTurn] = useState(0);
   useEffect(() => {
     const totalMs = enterMs + holdMs;
-    const timer = setTimeout(() => onDoneRef.current(), totalMs);
+    const timer = setTimeout(() => {
+      onDoneRef.current();
+      setTurn((n) => n + 1);
+    }, totalMs);
     return () => clearTimeout(timer);
-  }, [slideId, enterMs, holdMs]);
+  }, [slideId, enterMs, holdMs, turn]);
 
   return (
     <div ref={frameRef} className="absolute inset-0">

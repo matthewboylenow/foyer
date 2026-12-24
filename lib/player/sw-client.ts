@@ -80,10 +80,10 @@ function ask<T extends { id?: number }>(msg: Record<string, unknown>, timeoutMs:
  * whether to go ahead). Waits up to twenty seconds for a worker to take over
  * first, so the first load's warm-up is not lost.
  */
-export async function precacheMedia(urls: string[], timeoutMs: number): Promise<string[] | null> {
+export async function precacheMedia(urls: string[], timeoutMs: number, opts: { large?: boolean } = {}): Promise<string[] | null> {
   if (urls.length === 0) return [];
   if (!(await whenControlled(20_000))) return null;
-  const r = await ask<{ id: number; failed: string[] }>({ type: 'precache', urls }, timeoutMs);
+  const r = await ask<{ id: number; failed: string[] }>({ type: 'precache', urls, large: opts.large === true }, timeoutMs);
   return r ? r.failed : urls;
 }
 

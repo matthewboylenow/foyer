@@ -137,6 +137,32 @@ function noteDefault(displayId: string, data: ApiResponse) {
   }
 }
 
+/** A screen whose first playlist on this build is already an override has
+ *  no default to fall back to offline: fetch the display's no-override
+ *  playlist once and keep it (its small media is cached in the background). */
+let ensuringDefault = false;
+async function ensureDefaultSaved(displayId: string, data: ApiResponse) {
+  if (!data.override || loadDefault(displayId) || ensuringDefault) return;
+  ensuringDefault = true;
+  try {
+    const res = await fetch(`/api/display/${displayId}?resolve=1&default=1`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const { url } = (await res.json()) as { url?: string };
+    if (!url) return;
+    const m = await fetch(url);
+    if (!m.ok) return;
+    const def = (await m.json()) as ApiResponse;
+    if (def.override || !Array.isArray(def.slides) || def.slides.length === 0) return;
+    noteDefault(displayId, def);
+    const local = await localMediaMap(def.media ?? []);
+    void precacheMedia(planReadiness(mediaUrlsOf(def), def.media, new Set(local.keys()), true).precache, 10 * 60_000);
+  } catch {
+    /* next refetch tries again */
+  } finally {
+    ensuringDefault = false;
+  }
+}
+
 function saveToCache(displayId: string, data: ApiResponse) {
   try {
     localStorage.setItem(
@@ -278,6 +304,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
           if (data.slides.length > 0) {
             saveToCache(displayId, data);
             noteDefault(displayId, data);
+            void ensureDefaultSaved(displayId, data);
             // Nothing to lose on a first load: show it now, cache its media
             // in the background so a later offline reload has everything.
             void precacheMedia(mediaUrlsOf(data), MEDIA_READY_MS);
@@ -341,7 +368,11 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         // or streams where there is none).
         const local = await localMediaMap(data.media ?? []);
         const plan = planReadiness(current, data.media, new Set(local.keys()), local.size > 0 || (await localStorePresent()));
-        const failed = (await precacheMedia(plan.precache, MEDIA_READY_MS)) ?? plan.precache;
+        const failed = (await precacheMedia(plan.precache, MEDIA_READY_MS)) ?? [];
+        // Without a store (a browser screen) a large file is fetched into the
+        // browser cache in the background so the loops after the first do
+        // not stream it again; the first plays from the network meanwhile.
+        if (plan.stream.length > 0) void precacheMedia(plan.stream, 30 * 60_000, { large: true });
         const upcoming = all.filter((u) => !current.includes(u));
         if (upcoming.length > 0) void precacheMedia(planReadiness(upcoming, data.media, new Set(local.keys()), true).precache, 10 * 60_000);
         const notReady = [...failed, ...plan.awaitLocal];
@@ -368,14 +399,29 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       // Orientation can change live if the admin flips a display; update
       // immediately so subsequent renders use the new aspect / templates.
       setOrientation((prev) => (data.orientation !== prev ? data.orientation : prev));
+      const previous = lastDataRef.current;
       lastDataRef.current = data;
       if (slidesHaveChanged(slidesRef.current, data.slides)) {
-        queuedSlidesRef.current = await forScreen(data);
+        const shown = await forScreen(data);
+        // An override starting or ending, or a screen on a single slide (a
+        // looping video, a web page), cannot wait for a loop boundary that
+        // may be an hour away or never come: swap now. Ordinary playlist
+        // edits still wait for the boundary so a slide is never cut short.
+        const overrideChanged = (data.override?.id ?? null) !== (previous?.override?.id ?? null);
+        if (overrideChanged || slidesRef.current.length <= 1 || shown.length <= 1) {
+          queuedSlidesRef.current = null;
+          setSlides(shown);
+          setPool(buildShuffledPool(shown));
+          setCurrentIndex(0);
+        } else {
+          queuedSlidesRef.current = shown;
+        }
       }
       // Theme and orientation changes count too: an offline reload must
       // come back with what is on screen now.
       saveToCache(displayId, data);
       noteDefault(displayId, data);
+      void ensureDefaultSaved(displayId, data);
     } catch {
       // network blip — continue from current data
     } finally {
@@ -521,9 +567,15 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     const data = lastDataRef.current;
     const wait = msUntilOverrideEnd(data?.override, Date.now());
     if (wait === null) return;
+    // Browsers clamp timers past ~24.8 days to zero: re-arm instead.
+    const MAX_DELAY = 2_000_000_000;
     const t = setTimeout(async () => {
       const ended = lastDataRef.current;
       if (!ended?.override || ended.override.id !== data?.override?.id) return;
+      if ((msUntilOverrideEnd(ended.override, Date.now()) ?? 0) > 0) {
+        setOverrideEndTick((n) => n + 1); // not yet: arm the next stretch
+        return;
+      }
       const fresh = await fetchPlaylist(displayId, null).catch(() => null);
       if (fresh && fresh.version && fresh.version !== versionRef.current) {
         void refetch(fresh.version);
@@ -534,6 +586,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       if (!usableDefault(saved, displayId)) return;
       reportError({ source: 'player', message: `Override "${ended.override.name ?? ended.override.id}" ended while offline; showing the last default playlist`, displayId, context: { override: ended.override.id } });
       lastDataRef.current = saved;
+      saveToCache(displayId, saved);
       versionRef.current = saved.version ?? null;
       quietRef.current = saved.quietHours ?? null;
       setTheme(saved.theme ?? null);
@@ -544,7 +597,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       setPool(buildShuffledPool(shown));
       setCurrentIndex(0);
       setOverrideEndTick((n) => n + 1);
-    }, wait + 2000);
+    }, Math.min(wait + 2000, MAX_DELAY));
     return () => clearTimeout(t);
     // Re-armed whenever the playlist on screen changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps

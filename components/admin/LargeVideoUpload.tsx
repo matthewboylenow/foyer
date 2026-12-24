@@ -31,7 +31,7 @@ export function LargeVideoUpload({ onUploaded, maxGB = 4 }: { onUploaded: (v: Up
 
   async function handleFile(file: File) {
     setError(null);
-    if (!/\.(mp4|m4v|mov)$/i.test(file.name) && !/^video\/(mp4|quicktime)$/.test(file.type)) {
+    if (!/\.(mp4|mov)$/i.test(file.name) && !/^video\/(mp4|quicktime)$/.test(file.type)) {
       setError('Choose an MP4 (H.264) file.');
       return;
     }
@@ -80,7 +80,7 @@ export function LargeVideoUpload({ onUploaded, maxGB = 4 }: { onUploaded: (v: Up
           <Upload className="w-4 h-4 mr-2" /> Choose an MP4…
         </Button>
       )}
-      <input ref={inputRef} type="file" accept="video/mp4,video/quicktime,.mp4,.m4v,.mov" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleFile(f); }} />
+      <input ref={inputRef} type="file" accept="video/mp4,video/quicktime,.mp4,.mov" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleFile(f); }} />
       {error && <p className="text-sm text-rust">{error}</p>}
       <p className="text-xs text-navy/50 flex items-center gap-1"><Film className="w-3.5 h-3.5" /> Up to {maxGB} GB. Each Raspberry Pi downloads it once, verifies it and plays it from its own disk, so it keeps playing through an internet outage.</p>
     </div>

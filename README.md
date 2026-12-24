@@ -374,7 +374,16 @@ progress), ready, playing, expired or failed. When the window ends, every
 screen goes back to its usual content on its own, even if it is offline
 at that moment. A file carried to a Pi by hand (USB stick) goes into the
 store with `sudo /usr/local/bin/foyer-agent.sh --import-media /path/to/file.mp4
-<sha256>`; the checksum shown in the media library must match.
+<sha256>`; the checksum shown in the media library must match. Order of
+operations for a new video override: update the Pi agents, make sure every
+screen is on the current player build and its normal playlist (a Reload
+from the Displays page does both), then create the override; the player
+keeps that normal playlist aside so the screen can leave the video on
+time even if the internet is down then. A Pi has no clock battery: after
+a power cut with no internet its clock resumes from the last saved time,
+so an offline end can run late by the time the power was off. Screens
+without a Pi (a browser or TV app) stream the video and keep a copy in
+the browser cache when it has room; the admin page says so.
 
 **Device management.** Each Raspberry Pi's line on the Displays page has
 Maintenance (alerts for that screen are off while you work on it; a wrench

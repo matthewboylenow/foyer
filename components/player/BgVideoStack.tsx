@@ -108,8 +108,12 @@ function BgVideoEl({
     if (!el) return;
     if (active) {
       void el.play().catch(() => {
-        /* autoplay may be denied on first user-less load; the next cycle
-           will retry once the element has been seen. */
+        // Autoplay with sound is refused outside the kiosk: play silently
+        // rather than show a black screen. (A silent refusal retries next cycle.)
+        if (!el.muted) {
+          el.muted = true;
+          void el.play().catch(() => {});
+        }
       });
     } else {
       el.pause();

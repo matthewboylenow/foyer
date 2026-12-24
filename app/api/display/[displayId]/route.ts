@@ -37,7 +37,11 @@ export async function GET(
     if (!pub) {
       return Response.json({ orientation: display.orientation, slides: [], version: null }, { headers: NO_STORE });
     }
-    const doc = versionDocFor(display, pub, new Date());
+    // ?default=1: the same display with no override applied (what it goes
+    // back to), so a player can keep that playlist for an offline expiry.
+    const wantDefault = resolveOnly && new URL(req.url).searchParams.get('default') === '1';
+    const live = versionDocFor(display, pub, new Date());
+    const doc = wantDefault ? { ...live, overrideId: '' } : live;
     const version = versionOf(doc);
     await rememberVersionDoc(doc);
     const url = new URL(`/api/manifest/${display.id}/${version}.json`, req.url);

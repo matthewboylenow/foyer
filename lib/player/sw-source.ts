@@ -147,6 +147,18 @@ function cacheable(res) {
   const len = Number(res.headers.get('Content-Length') || 0);
   return res.ok && res.status === 200 && !(len > MAX_CACHE_BYTES);
 }
+// A screen with no local store (a browser, a TV) may keep a large file in
+// the cache so a looping video is not streamed again every loop, if the
+// browser has the room.
+async function roomFor(bytes) {
+  try {
+    if (!navigator.storage || !navigator.storage.estimate) return false;
+    const { quota, usage } = await navigator.storage.estimate();
+    return (quota || 0) - (usage || 0) > bytes * 1.2;
+  } catch (e) {
+    return false;
+  }
+}
 
 async function mediaResponse(request) {
   const url = new URL(request.url);
@@ -160,14 +172,21 @@ async function mediaResponse(request) {
     if (cacheable(res)) cache.put(key, res.clone()).catch(() => {});
     return res;
   }
-  try {
-    // Headers must arrive within the timeout; a server that accepts the
-    // connection but never answers (a router up before the uplink) counts
-    // as away.
-    return await withTimeout(fetch(request), NETWORK_TIMEOUT_MS);
-  } catch (e) {
-    const hit = await cache.match(key, { ignoreVary: true });
-    if (!hit) throw e;
+  // Media URLs are immutable: a full copy in the cache answers ranges
+  // directly (offline, and without streaming a large file again per loop).
+  let hit = await cache.match(key, { ignoreVary: true });
+  if (!hit) {
+    try {
+      // Headers must arrive within the timeout; a server that accepts the
+      // connection but never answers (a router up before the uplink) counts
+      // as away.
+      return await withTimeout(fetch(request), NETWORK_TIMEOUT_MS);
+    } catch (e) {
+      hit = await cache.match(key, { ignoreVary: true });
+      if (!hit) throw e;
+    }
+  }
+  {
     const blob = await hit.blob();
     const r = parseRange(range, blob.size);
     if (!r || r.start >= blob.size || r.start > r.end) {
@@ -244,7 +263,7 @@ async function fetchFull(u) {
   }
 }
 
-async function precache(urls) {
+async function precache(urls, large) {
   const cache = await caches.open(MEDIA);
   const failed = [];
   const queue = [...urls];
@@ -256,7 +275,13 @@ async function precache(urls) {
         const key = new Request(u, { method: 'GET' });
         if (await cache.match(key, { ignoreVary: true })) continue;
         const res = await fetchFull(u);
-        if (!cacheable(res)) continue; // too large: it streams, nothing to wait for
+        if (!cacheable(res)) {
+          const len = Number(res.headers.get('Content-Length') || 0);
+          if (!(large && res.ok && res.status === 200 && (await roomFor(len)))) {
+            if (res.body) res.body.cancel().catch(() => {});
+            continue; // too large for this device: it streams, nothing to wait for
+          }
+        }
         await cache.put(key, res);
       } catch (e) {
         failed.push(u);
@@ -271,7 +296,7 @@ self.addEventListener('message', (event) => {
   const data = event.data || {};
   const reply = (msg) => { if (event.source) event.source.postMessage(msg); };
   if (data.type === 'precache' && Array.isArray(data.urls)) {
-    event.waitUntil(precache(data.urls).then((failed) => reply({ type: 'precached', id: data.id, failed })));
+    event.waitUntil(precache(data.urls, data.large === true).then((failed) => reply({ type: 'precached', id: data.id, failed })));
   } else if (data.type === 'cache-shell' && typeof data.url === 'string') {
     event.waitUntil((async () => {
       let ok = false;
