@@ -256,8 +256,10 @@ FLAGS=(
   --disk-cache-size=536870912
   --overscroll-history-navigation=0
   --disable-pinch --no-first-run --password-store=basic
-  --enable-features=OverlayScrollbar
 )
+# No --enable-features of our own: Chromium keeps only the last such switch,
+# and the Raspberry Pi package passes its own (the hardware video decoder
+# among them) through /etc/chromium.d before ours.
 # On a Wayland session Chromium is started on the native Wayland path first:
 # that is where Raspberry Pi OS gives it the hardware H.264 decoder (under
 # XWayland video is decoded in software and 1080p stutters). Some older
@@ -295,6 +297,10 @@ wait_for_foyer() {
 
 while true; do
   wait_for_foyer
+  # local.env may have changed since the last start (the agent's frame
+  # watchdog can force XWayland there; rotation lives there too).
+  [[ -f /etc/foyer/local.env ]] && source /etc/foyer/local.env
+  OZONE_MODE="${FOYER_OZONE_WAYLAND:-auto}"
   extra="$(ozone_flags)"
   started=$(date +%s)
   # shellcheck disable=SC2086
@@ -306,6 +312,9 @@ while true; do
     echo "$(date -Is) chromium exited ($code) after ${ran}s on native Wayland (attempt $NATIVE_FAILS of 2)" >>"$LOG"
     (( NATIVE_FAILS >= 2 )) && echo "$(date -Is) falling back to XWayland for this session" >>"$LOG"
   else
+    # A run that lasted proves this path works here: only consecutive quick
+    # exits count against native Wayland.
+    [[ -n "$extra" ]] && NATIVE_FAILS=0
     echo "$(date -Is) chromium exited ($code) after ${ran}s, restarting in 2s" >>"$LOG"
   fi
   sleep 2
