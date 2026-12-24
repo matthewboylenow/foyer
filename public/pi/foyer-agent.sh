@@ -28,7 +28,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.4.0"
+AGENT_VERSION="2.4.1"
 
 # Overridable for the test harness (lib/pi/__tests__/agent-sync.test.ts).
 ETC="${FOYER_ETC:-/etc/foyer}"

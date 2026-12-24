@@ -467,7 +467,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-24): PR 1 to PR 9 merged and in production; PR 10 (video overrides for the Christmas Memorial Scroll) open.
+Status (2026-12-24): PR 1 to PR 10 merged and in production; PR 11 (Pi video playback: native Wayland, blur fill) open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
