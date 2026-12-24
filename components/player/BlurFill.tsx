@@ -43,6 +43,14 @@ export function BlurFill({ video, active = true }: { video: HTMLVideoElement | n
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       if (!vw || !vh) return;
+      // A video that already has the box's shape leaves nothing to fill:
+      // skip the per-frame copy (it costs a Raspberry Pi real decode time).
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && Math.abs(vw / vh - rect.width / rect.height) < 0.02) {
+        if (canvas.style.visibility !== 'hidden') canvas.style.visibility = 'hidden';
+        return;
+      }
+      if (canvas.style.visibility === 'hidden') canvas.style.visibility = '';
       const cw = canvas.width;
       const ch = canvas.height;
       const s = Math.max(cw / vw, ch / vh);

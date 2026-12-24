@@ -28,7 +28,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.4.0"
+AGENT_VERSION="2.4.1"
 
 # Overridable for the test harness (lib/pi/__tests__/agent-sync.test.ts).
 ETC="${FOYER_ETC:-/etc/foyer}"
@@ -202,10 +202,20 @@ frame_watchdog() {
   [[ "$(awk '{print $2}' "$FRAMES" | sort -u | wc -l)" -eq 1 ]] || return 0
   local last; last="$(jq -r '.lastStuckRecoveryAt // empty' "$MEDIA_STATE" 2>/dev/null || true)"
   if [[ -n "$last" ]] && (( $(date +%s) - $(date -d "$last" +%s 2>/dev/null || echo 0) < 1800 )); then return 0; fi
+  # Two stuck recoveries in a row while Chromium runs on native Wayland
+  # (a frozen window there is the one failure the launcher cannot see):
+  # switch this device to XWayland, which the launcher reads on restart.
+  local streak; streak="$(jq -r '.stuckStreak // 0' "$MEDIA_STATE" 2>/dev/null || echo 0)"
+  if [[ -n "$last" ]] && (( $(date +%s) - $(date -d "$last" +%s 2>/dev/null || echo 0) > 7200 )); then streak=0; fi
+  streak=$((streak + 1))
+  if (( streak >= 2 )) && pgrep -f -- '--ozone-platform=wayland' >/dev/null 2>&1 && [[ "${FOYER_OZONE_WAYLAND:-auto}" != "0" ]]; then
+    log "frame watchdog: second stuck frame in a row on native Wayland; forcing XWayland for this device"
+    set_local FOYER_OZONE_WAYLAND 0
+  fi
   log "frame watchdog: same frame for 15 minutes on dynamic content; restarting chromium"
   pkill -f -- '--kiosk' || true
   : > "$FRAMES"
-  jq --arg t "$(date -Is)" '.lastStuckRecoveryAt = $t' "$MEDIA_STATE" > "$MEDIA_STATE.tmp" 2>/dev/null && mv -f "$MEDIA_STATE.tmp" "$MEDIA_STATE"
+  jq --arg t "$(date -Is)" --argjson n "$streak" '.lastStuckRecoveryAt = $t | .stuckStreak = $n' "$MEDIA_STATE" > "$MEDIA_STATE.tmp" 2>/dev/null && mv -f "$MEDIA_STATE.tmp" "$MEDIA_STATE"
 }
 : "${FOYER_URL:?FOYER_URL is not set}"
 : "${FOYER_DISPLAY_ID:?FOYER_DISPLAY_ID is not set}"

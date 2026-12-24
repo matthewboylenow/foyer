@@ -152,7 +152,14 @@ Per-minute device health goes into hourly hashes in the live store
 row per device. Do not write per-check-in telemetry to Neon. Device
 settings the admin changes (maintenance, CEC) live in `devices.config`,
 reach the Pi in the check-in reply, and are kept on the Pi in
-`/etc/foyer/local.env`.
+`/etc/foyer/local.env`. The kiosk launcher (a heredoc in `install.sh`,
+tested by extraction in `lib/pi/__tests__/kiosk-launcher.test.ts`) starts
+Chromium on native Wayland for hardware video decode and falls back to
+XWayland after two consecutive quick exits, or when the frame watchdog
+writes `FOYER_OZONE_WAYLAND=0`; the launcher re-reads `local.env` before
+every Chromium start. Never add an `--enable-features` switch of our own
+to the kiosk flags: Chromium keeps only the last one and the Pi package
+passes its own.
 
 ## Multi-tenancy
 

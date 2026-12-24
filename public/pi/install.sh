@@ -256,12 +256,26 @@ FLAGS=(
   --disk-cache-size=536870912
   --overscroll-history-navigation=0
   --disable-pinch --no-first-run --password-store=basic
-  --enable-features=OverlayScrollbar
 )
-# Chromium runs under XWayland on Wayland sessions by default, which works on
-# every Pi OS build. Forcing --ozone-platform=wayland is faster on some builds
-# but exits immediately on others; set FOYER_OZONE_WAYLAND=1 in foyer.env to try it.
-[[ -n "${WAYLAND_DISPLAY:-}" && "${FOYER_OZONE_WAYLAND:-0}" == "1" ]] && FLAGS+=(--ozone-platform=wayland)
+# No --enable-features of our own: Chromium keeps only the last such switch,
+# and the Raspberry Pi package passes its own (the hardware video decoder
+# among them) through /etc/chromium.d before ours.
+# On a Wayland session Chromium is started on the native Wayland path first:
+# that is where Raspberry Pi OS gives it the hardware H.264 decoder (under
+# XWayland video is decoded in software and 1080p stutters). Some older
+# images exit at once on that path, so after two quick exits the loop falls
+# back to XWayland for the rest of the session. FOYER_OZONE_WAYLAND=0 in
+# foyer.env or local.env forces XWayland; =1 forces native Wayland.
+OZONE_MODE="${FOYER_OZONE_WAYLAND:-auto}"
+NATIVE_FAILS=0
+ozone_flags() {
+  [[ -n "${WAYLAND_DISPLAY:-}" ]] || return 0
+  case "$OZONE_MODE" in
+    1) echo "--ozone-platform=wayland" ;;
+    0) ;;
+    *) (( NATIVE_FAILS < 2 )) && echo "--ozone-platform=wayland" ;;
+  esac
+}
 
 # After a power cut the Pi is often up before the Wi-Fi/router is. Once the
 # player's service worker has been installed in this profile, Chromium can
@@ -283,8 +297,26 @@ wait_for_foyer() {
 
 while true; do
   wait_for_foyer
-  "$FOYER_CHROMIUM" "${FLAGS[@]}" >>"$LOG" 2>&1
-  echo "$(date -Is) chromium exited ($?), restarting in 2s" >>"$LOG"
+  # local.env may have changed since the last start (the agent's frame
+  # watchdog can force XWayland there; rotation lives there too).
+  [[ -f /etc/foyer/local.env ]] && source /etc/foyer/local.env
+  OZONE_MODE="${FOYER_OZONE_WAYLAND:-auto}"
+  extra="$(ozone_flags)"
+  started=$(date +%s)
+  # shellcheck disable=SC2086
+  "$FOYER_CHROMIUM" "${FLAGS[@]}" $extra >>"$LOG" 2>&1
+  code=$?
+  ran=$(( $(date +%s) - started ))
+  if [[ -n "$extra" && "$OZONE_MODE" == "auto" && $ran -lt 20 ]]; then
+    NATIVE_FAILS=$((NATIVE_FAILS + 1))
+    echo "$(date -Is) chromium exited ($code) after ${ran}s on native Wayland (attempt $NATIVE_FAILS of 2)" >>"$LOG"
+    (( NATIVE_FAILS >= 2 )) && echo "$(date -Is) falling back to XWayland for this session" >>"$LOG"
+  else
+    # A run that lasted proves this path works here: only consecutive quick
+    # exits count against native Wayland.
+    [[ -n "$extra" ]] && NATIVE_FAILS=0
+    echo "$(date -Is) chromium exited ($code) after ${ran}s, restarting in 2s" >>"$LOG"
+  fi
   sleep 2
 done
 EOF

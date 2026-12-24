@@ -383,7 +383,15 @@ time even if the internet is down then. A Pi has no clock battery: after
 a power cut with no internet its clock resumes from the last saved time,
 so an offline end can run late by the time the power was off. Screens
 without a Pi (a browser or TV app) stream the video and keep a copy in
-the browser cache when it has room; the admin page says so.
+the browser cache when it has room; the admin page says so. Smooth 1080p
+video on a Raspberry Pi needs Chromium's hardware decoder, which Raspberry
+Pi OS provides on the native Wayland path: the kiosk launcher tries that
+first and falls back to XWayland if Chromium will not start on it (set
+`FOYER_OZONE_WAYLAND=0` or `=1` in `/etc/foyer/local.env` to force one).
+If the native path ever shows a frozen picture, the agent's frame
+watchdog forces XWayland on that device after two stuck recoveries in a
+row. A launcher change takes effect on the next reboot. Manual escape
+hatch over SSH: `echo FOYER_OZONE_WAYLAND=0 | sudo tee -a /etc/foyer/local.env && sudo reboot`.
 
 **Device management.** Each Raspberry Pi's line on the Displays page has
 Maintenance (alerts for that screen are off while you work on it; a wrench
