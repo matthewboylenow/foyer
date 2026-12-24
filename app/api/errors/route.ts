@@ -1,4 +1,5 @@
 import { db } from '@/lib/db/client';
+import { isUuid } from '@/lib/uuid';
 import { errors } from '@/lib/db/schema';
 import { getCurrentTenant } from '@/lib/tenant';
 import { rateLimit } from '@/lib/live';
@@ -40,7 +41,8 @@ export async function POST(req: Request) {
         : 'Empty error';
     const stack = typeof body?.stack === 'string' ? body.stack.slice(0, MAX_STACK) : null;
     const displayId = typeof body?.displayId === 'string' ? body.displayId : null;
-    const slideId = typeof body?.slideId === 'string' ? body.slideId : null;
+    // Synthetic ids (override:<id>) are kept in the context, not the uuid column.
+    const slideId = isUuid(body?.slideId) ? body.slideId : null;
     const context = body?.context && typeof body.context === 'object' ? body.context : {};
 
     // A looping player must not fill the table: twenty reports an hour per

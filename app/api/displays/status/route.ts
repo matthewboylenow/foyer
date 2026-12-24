@@ -3,6 +3,7 @@ import { db } from '@/lib/db/client';
 import { getPubRecord, versionDocFor, versionOf, nextBoundaryAfter } from '@/lib/manifest/pointer';
 import { expand, nextOverrideChange, occurrenceEndAt } from '@/lib/overrides/schedule';
 import { idsForDisplay } from '@/lib/displays/targets';
+import { onlyUuids, isUuid } from '@/lib/uuid';
 import { getManifestText, rememberVersionDoc } from '@/lib/manifest/build';
 import { devices, displays, slides, media, settings, type SlideWithContent, deviceHealthDays } from '@/lib/db/schema';
 import type { DeviceConfig, DeviceKind } from '@/lib/db/schema';
@@ -179,9 +180,9 @@ export async function GET() {
   });
 
   // Pull the set of current slides referenced by these displays in one query.
-  const slideIds = lives
-    .map((l) => l?.slideId ?? null)
-    .filter((id): id is string => Boolean(id));
+  // A player on a video or web-page override reports a synthetic id
+  // (override:<id>); those have no row and must never reach the uuid column.
+  const slideIds = onlyUuids(lives.map((l) => l?.slideId ?? null));
   const slideRows = slideIds.length
     ? await db.query.slides.findMany({ where: inArray(slides.id, slideIds) })
     : [];
@@ -272,7 +273,7 @@ export async function GET() {
   const result: DisplayStatusPayload[] = rows.map((d, i) => {
     const liveState = lives[i];
     const agent = agents[i];
-    const slide = liveState?.slideId ? slideMap.get(liveState.slideId) ?? null : null;
+    const slide = isUuid(liveState?.slideId) ? slideMap.get(liveState.slideId) ?? null : null;
     const orientation = d.orientation === 'landscape' ? 'landscape' : 'portrait';
     // Pick the orientation-appropriate content slot so the now-playing
     // thumb matches what the TV is actually rendering.
