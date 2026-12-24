@@ -59,6 +59,21 @@ describe('foyer-media-server.py', () => {
     expect(head.headers.get('content-length')).toBe('1000');
   });
 
+  it('serves a large file by range from the tail without reading it whole', async () => {
+    const big = randomBytes(48 * 1024 * 1024);
+    const bsha = createHash('sha256').update(big).digest('hex');
+    writeFileSync(path.join(dir, `${bsha}.mp4`), big);
+    const tail = await fetch(`${BASE}/${bsha}.mp4`, { headers: { Range: `bytes=${big.length - 65536}-` } });
+    expect(tail.status).toBe(206);
+    expect(tail.headers.get('content-range')).toBe(`bytes ${big.length - 65536}-${big.length - 1}/${big.length}`);
+    expect(Buffer.from(await tail.arrayBuffer()).equals(big.subarray(big.length - 65536))).toBe(true);
+    const mid = await fetch(`${BASE}/${bsha}.mp4`, { headers: { Range: 'bytes=10000000-10000999' } });
+    expect(mid.status).toBe(206);
+    expect(Buffer.from(await mid.arrayBuffer()).equals(big.subarray(10_000_000, 10_001_000))).toBe(true);
+    const ready = await (await fetch(`${BASE}/ready?sha=${bsha}`)).json();
+    expect(ready.ready).toEqual([bsha]);
+  }, 60_000);
+
   it('answers readiness and state, and serves nothing else', async () => {
     const other = 'a'.repeat(64);
     expect(await (await fetch(`${BASE}/ready?sha=${sha},${other},junk`)).json()).toEqual({ ready: [sha], missing: [other] });

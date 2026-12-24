@@ -53,3 +53,78 @@ export function sha256Hex(text: string): string {
   for (let i = 0; i < 8; i++) out += h[i].toString(16).padStart(8, '0');
   return out;
 }
+
+/**
+ * Incremental SHA-256 over byte chunks (a file read slice by slice in the
+ * browser, a stream on the server). Same core as sha256Hex, checked against
+ * node:crypto in sha256.test.ts.
+ */
+export class Sha256Stream {
+  private h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  private w = new Uint32Array(64);
+  private buf = new Uint8Array(64);
+  private bufLen = 0;
+  private total = 0;
+  private done = false;
+
+  update(chunk: Uint8Array): this {
+    if (this.done) throw new Error('digest already taken');
+    this.total += chunk.length;
+    let off = 0;
+    if (this.bufLen > 0) {
+      const take = Math.min(64 - this.bufLen, chunk.length);
+      this.buf.set(chunk.subarray(0, take), this.bufLen);
+      this.bufLen += take;
+      off = take;
+      if (this.bufLen === 64) {
+        this.block(this.buf, 0);
+        this.bufLen = 0;
+      }
+    }
+    for (; off + 64 <= chunk.length; off += 64) this.block(chunk, off);
+    if (off < chunk.length) {
+      this.buf.set(chunk.subarray(off), 0);
+      this.bufLen = chunk.length - off;
+    }
+    return this;
+  }
+
+  digestHex(): string {
+    if (this.done) throw new Error('digest already taken');
+    this.done = true;
+    const bitLen = this.total * 8;
+    const padLen = this.bufLen < 56 ? 64 : 128;
+    const tail = new Uint8Array(padLen);
+    tail.set(this.buf.subarray(0, this.bufLen));
+    tail[this.bufLen] = 0x80;
+    const v = new DataView(tail.buffer);
+    v.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000));
+    v.setUint32(padLen - 4, bitLen >>> 0);
+    for (let off = 0; off < padLen; off += 64) this.block(tail, off);
+    return Array.from(this.h, (x) => x.toString(16).padStart(8, '0')).join('');
+  }
+
+  private block(bytes: Uint8Array, off: number): void {
+    const w = this.w;
+    const h = this.h;
+    const view = new DataView(bytes.buffer, bytes.byteOffset + off, 64);
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
+  }
+}

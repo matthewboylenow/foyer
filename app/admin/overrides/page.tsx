@@ -1,8 +1,8 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { listGroups } from '@/lib/displays/groups';
 import { getCurrentTenant } from '@/lib/tenant';
 import { db } from '@/lib/db/client';
-import { displays } from '@/lib/db/schema';
+import { displays, media } from '@/lib/db/schema';
 import { getSlidesByTenant, getCollectionsByTenant } from '@/lib/db/queries';
 import { listOverrides, tenantZone } from '@/lib/overrides/store';
 import { OverridesManager } from '@/components/admin/OverridesManager';
@@ -12,13 +12,14 @@ export const dynamic = 'force-dynamic';
 export default async function OverridesPage() {
   const tenant = await getCurrentTenant();
   if (!tenant) return null;
-  const [rows, displayRows, slideRows, collections, zone, groupRows] = await Promise.all([
+  const [rows, displayRows, slideRows, collections, zone, groupRows, videoRows] = await Promise.all([
     listOverrides(tenant.id),
     db.query.displays.findMany({ where: eq(displays.tenantId, tenant.id), columns: { id: true, name: true } }),
     getSlidesByTenant(tenant.id),
     getCollectionsByTenant(tenant.id),
     tenantZone(tenant.id),
     listGroups(tenant.id),
+    db.query.media.findMany({ where: and(eq(media.tenantId, tenant.id), eq(media.type, 'video')), orderBy: (t, { desc }) => [desc(t.uploadedAt)], columns: { id: true, blobUrl: true, filename: true, bytes: true, durationSec: true, sha256: true } }),
   ]);
   return (
     <div>
@@ -36,6 +37,7 @@ export default async function OverridesPage() {
         groups={groupRows.map((g) => ({ id: g.id, name: g.name, displayIds: g.displayIds as string[] }))}
         slides={slideRows.map((s) => ({ id: s.id, title: s.title, templateType: s.templateType, active: s.active }))}
         collections={collections.map((c) => ({ id: c.id, name: c.name }))}
+        videos={videoRows}
         zone={zone}
       />
     </div>

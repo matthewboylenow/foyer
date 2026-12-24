@@ -45,6 +45,8 @@ export function sanitizeAgentInfo(body: Record<string, unknown>): AgentInfo {
     mediaTotal: num('mediaTotal'),
     mediaMissing: Array.isArray(body.mediaMissing) ? (body.mediaMissing as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 10).map((x) => x.slice(0, 120)) : undefined,
     mediaDownloading: str('mediaDownloading', 160),
+    mediaDownloadingBytes: num('mediaDownloadingBytes'),
+    mediaDownloadingTotal: num('mediaDownloadingTotal'),
     mediaFreeMb: num('mediaFreeMb'),
     lastStuckRecoveryAt: (() => { const v = str('lastStuckRecoveryAt', 40); return v && !Number.isNaN(Date.parse(v)) ? v : undefined; })(),
     dnsMs: num('dnsMs'),

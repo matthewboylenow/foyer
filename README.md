@@ -359,6 +359,23 @@ vertical and horizontal versions together; on a display's card, "preview
 at this size" opens the slide on screen in a window the size that TV
 reports.
 
+**Video overrides (a memorial scroll, a concert recording).** Overrides →
+New → "A video, full screen": upload an MP4 of any length (up to 4 GB).
+The browser checksums it, uploads it straight to storage in parts with a
+progress bar, and registers it; the override then names it. Choose
+whether its sound plays and whether to show the whole picture or fill the
+screen, pick the screens, and the window (in your clock's time zone; the
+page says the parish zone). Each Raspberry Pi downloads the file once to
+its own disk, verifying it, resuming after a dropped connection, and only
+then switches to the video, which loops full screen and keeps playing
+through internet outages and reboots. Other screens stream it. The
+override's screens list shows each one as scheduled, downloading (with
+progress), ready, playing, expired or failed. When the window ends, every
+screen goes back to its usual content on its own, even if it is offline
+at that moment. A file carried to a Pi by hand (USB stick) goes into the
+store with `sudo /usr/local/bin/foyer-agent.sh --import-media /path/to/file.mp4
+<sha256>`; the checksum shown in the media library must match.
+
 **Device management.** Each Raspberry Pi's line on the Displays page has
 Maintenance (alerts for that screen are off while you work on it; a wrench
 shows), CEC (optional: the TV is switched on and off by schedule over

@@ -17,10 +17,12 @@ const TEMPLATE_COLORS: Record<TemplateKey, { bg: string; fg: string }> = {
   app_promo: { bg: '#16264E', fg: '#FAF9F7' },
   poster: { bg: '#0B0D12', fg: '#D4AF37' },
   external_url: { bg: '#1F346D', fg: '#FAF9F7' },
+  video_loop: { bg: '#101c3a', fg: '#FAF9F7' },
 };
 
 export default function NewSlidePage() {
-  const templateKeys = Object.keys(templates) as TemplateKey[];
+  // A video loop is made by a video override, never authored as a slide.
+  const templateKeys = (Object.keys(templates) as TemplateKey[]).filter((k) => k !== 'video_loop');
 
   return (
     <div>

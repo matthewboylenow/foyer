@@ -97,6 +97,11 @@ export async function localMediaMap(entries: ManifestMediaEntry[]): Promise<Map<
   return out;
 }
 
+/** Is the Pi's store answering right now (probed, with the negative TTL)? */
+export async function localStorePresent(): Promise<boolean> {
+  return probe();
+}
+
 /** Rewrite a slide's resolved media through the map. */
 export function remapResolved<T extends { resolvedMedia?: Record<string, string> }>(slides: T[], map: Map<string, string>): T[] {
   if (map.size === 0) return slides;

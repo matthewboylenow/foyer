@@ -28,7 +28,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.3.0"
+AGENT_VERSION="2.4.0"
 
 # Overridable for the test harness (lib/pi/__tests__/agent-sync.test.ts).
 ETC="${FOYER_ETC:-/etc/foyer}"
@@ -56,14 +56,19 @@ media_total_kb() { df -Pk "$MEDIA_DIR" 2>/dev/null | awk 'NR==2{v=$2} END{print 
 
 write_media_state() {
   # write_media_state VERSION TOTAL READY DOWNLOADING DYNAMIC MISSING...
+  # DOWNLOADING_SHA and DOWNLOADING_BYTES (the file's full size) may be set
+  # in the environment by the caller so the check-in can report progress.
   local version="$1" total="$2" ready="$3" downloading="$4" dynamic="$5"; shift 5
   local cached=""; [[ $# -eq 0 && -z "$downloading" ]] && cached="$version"
   local free_kb; free_kb="$(media_free_kb)"; local free_mb=$(( ${free_kb:-0} / 1024 ))
   local prev_stuck; prev_stuck="$(jq -r '.lastStuckRecoveryAt // empty' "$MEDIA_STATE" 2>/dev/null || true)"
   jq -n --arg version "$version" --arg cached "$cached" --argjson total "$total" --argjson ready "$ready" \
     --arg downloading "$downloading" --argjson dynamic "$dynamic" --argjson free "$free_mb" --arg stuck "$prev_stuck" \
+    --arg dsha "${DOWNLOADING_SHA:-}" --arg dbytes "${DOWNLOADING_BYTES:-}" \
     '{version:$version, cachedVersion:(if $cached=="" then null else $cached end), mediaTotal:$total, mediaReady:$ready,
       mediaDownloading:(if $downloading=="" then null else $downloading end), mediaMissing:$ARGS.positional, dynamic:$dynamic,
+      mediaDownloadingSha:(if $downloading=="" or $dsha=="" then null else $dsha end),
+      mediaDownloadingTotal:(if $downloading=="" or $dbytes=="" then null else ($dbytes|tonumber) end),
       mediaFreeMb:$free, lastStuckRecoveryAt:(if $stuck=="" then null else $stuck end), updatedAt:(now|todate)}' \
     --args "$@" > "$MEDIA_STATE.tmp" && mv -f "$MEDIA_STATE.tmp" "$MEDIA_STATE"
 }
@@ -99,28 +104,64 @@ sync_media() {
     reserve=$(( ${total_kb:-0} / 10 )); (( reserve < 1048576 )) && reserve=1048576
     need=$(( bytes / 1024 + reserve ))
     if (( ${avail:-0} < need )); then missing+=("$murl (no space)"); continue; fi
-    write_media_state "$version" "$total" "$ready" "$murl" "$dynamic" "${missing[@]}"
+    DOWNLOADING_SHA="$sha" DOWNLOADING_BYTES="$bytes" write_media_state "$version" "$total" "$ready" "$murl" "$dynamic" "${missing[@]}"
     local full="$murl"; [[ "$murl" == /* ]] && full="$FOYER_URL$murl"
     # https only, unless Foyer itself is plain http (a development server).
     local proto='=https'; [[ "$FOYER_URL" == http://* ]] && proto='=http,https'
-    if curl -fsSL --proto "$proto" --proto-redir "$proto" --max-time 900 -C - -o "$f.part" "$full" 2>/dev/null && [[ "$(sha256sum "$f.part" | awk '{print $1}')" == "$sha" ]]; then
-      chmod 0644 "$f.part"; mv -f "$f.part" "$f"; ready=$((ready + 1))
+    # A partial file larger than the whole cannot be right: start over.
+    if [[ -f "$f.part" ]] && (( $(stat -c %s "$f.part" 2>/dev/null || echo 0) > bytes )); then rm -f "$f.part"; fi
+    # Resumable (-C -): a dropped connection keeps the partial for the next
+    # run, which continues where it stopped; only a complete file whose hash
+    # is wrong is thrown away. The file is never in place until verified.
+    if curl -fsSL --proto "$proto" --proto-redir "$proto" --max-time 3600 --speed-limit 1024 --speed-time 120 -C - -o "$f.part" "$full" 2>/dev/null; then
+      if [[ "$(sha256sum "$f.part" | awk '{print $1}')" == "$sha" ]]; then
+        chmod 0644 "$f.part"; mv -f "$f.part" "$f"; ready=$((ready + 1))
+      else
+        log "media: $murl downloaded but its hash is wrong; discarded"
+        rm -f "$f.part"; missing+=("$murl (bad hash)")
+      fi
     else
-      rm -f "$f.part"; missing+=("$murl")
+      local have; have="$(stat -c %s "$f.part" 2>/dev/null || echo 0)"
+      log "media: $murl interrupted at $have of $bytes bytes; will resume"
+      missing+=("$murl")
     fi
   done < <(echo "$manifest" | jq -r '.media[]? | select(.sha256 and .ext) | "\(.sha256) \(.ext) \(.bytes // 0) \(.url)"')
-  # Files no manifest has needed for a week go; stale partials go after a day.
-  find "$MEDIA_DIR" -maxdepth 1 -type f -name '*.part' -mtime +1 -delete 2>/dev/null || true
+  # Files no manifest has needed for a month go (an override's month-long
+  # video must not take the usual playlist's files with it, and vice versa);
+  # partials nothing touched for three days go.
+  find "$MEDIA_DIR" -maxdepth 1 -type f -name '*.part' -mtime +3 -delete 2>/dev/null || true
   while IFS= read -r f; do
     local base; base="$(basename "$f")"; base="${base%.*}"
     echo "$manifest" | jq -e --arg b "$base" 'any(.media[]?; .sha256 == $b)' >/dev/null 2>&1 || rm -f "$f"
-  done < <(find "$MEDIA_DIR" -maxdepth 1 -type f ! -name 'state.json' ! -name '*.part' -mtime +7 2>/dev/null)
+  done < <(find "$MEDIA_DIR" -maxdepth 1 -type f ! -name 'state.json' ! -name '*.part' -mtime +30 2>/dev/null)
   write_media_state "$version" "$total" "$ready" "" "$dynamic" "${missing[@]}"
 }
 
 if [[ "${1:-}" == "--sync-media" ]]; then
   : "${FOYER_URL:?FOYER_URL is not set}"; : "${FOYER_DISPLAY_ID:?FOYER_DISPLAY_ID is not set}"
   sync_media; exit 0
+fi
+
+# --import-media FILE [SHA256]: put a file carried here by hand (USB stick,
+# scp) into the store under its hash, so the screen never has to download
+# it. The hash is computed here; when the expected one is given it must
+# match. The store keeps it only if the current manifest wants it, same as
+# a download; the next sync reports it ready.
+if [[ "${1:-}" == "--import-media" ]]; then
+  src="${2:-}"; want="${3:-}"
+  [[ -f "$src" ]] || { echo "no such file: $src" >&2; exit 2; }
+  umask 022; mkdir -p "$MEDIA_DIR"; chmod 0755 "$MEDIA_DIR" 2>/dev/null || true
+  sha="$(sha256sum "$src" | awk '{print $1}')"
+  if [[ -n "$want" && "$want" != "$sha" ]]; then echo "hash mismatch: file is $sha, expected $want; not imported" >&2; exit 3; fi
+  ext="${src##*.}"; ext="${ext,,}"
+  [[ "$ext" =~ ^[a-z0-9]{2,5}$ && "$ext" != "$src" ]] || { echo "the file needs an extension (for example .mp4)" >&2; exit 2; }
+  dest="$MEDIA_DIR/$sha.$ext"
+  if [[ -s "$dest" ]]; then echo "already in the store: $dest"; exit 0; fi
+  cp "$src" "$dest.part" && chmod 0644 "$dest.part" && sync && mv -f "$dest.part" "$dest"
+  echo "imported: $dest ($(stat -c %s "$dest") bytes)"
+  # Let the sync re-count and report it ready right away.
+  if [[ -n "${FOYER_URL:-}" && -n "${FOYER_DISPLAY_ID:-}" ]]; then sync_media || true; fi
+  exit 0
 fi
 
 kick_media_sync() {
@@ -264,10 +305,18 @@ if [[ -s "$VAR/cec.state" ]]; then
   payload="$(jq -cn --argjson p "$payload" --slurpfile c "$VAR/cec.state" '$p + ($c[0] | {cecLastAction, cecLastAt, cecLastOk, cecError} | with_entries(select(.value != null)))' 2>/dev/null || echo "$payload")"
 fi
 
-# Media store state rides along (see sync_media).
+# Media store state rides along (see sync_media), with the bytes of the
+# file being downloaded right now (the partial's size) for the dashboard.
 if [[ -s "$MEDIA_STATE" ]]; then
-  payload="$(jq -cn --argjson p "$payload" --slurpfile m "$MEDIA_STATE" \
-    '$p + ($m[0] | {cachedVersion, mediaReady, mediaTotal, mediaMissing, mediaDownloading, mediaFreeMb, lastStuckRecoveryAt} | with_entries(select(.value != null)))' 2>/dev/null || echo "$payload")"
+  dl_sha="$(jq -r '.mediaDownloadingSha // empty' "$MEDIA_STATE" 2>/dev/null || true)"
+  dl_have=""
+  if [[ -n "$dl_sha" ]]; then
+    dl_part="$(ls "$MEDIA_DIR/$dl_sha".*.part 2>/dev/null | head -1 || true)"
+    [[ -n "$dl_part" ]] && dl_have="$(stat -c %s "$dl_part" 2>/dev/null || echo 0)"
+  fi
+  payload="$(jq -cn --argjson p "$payload" --slurpfile m "$MEDIA_STATE" --arg have "$dl_have" \
+    '$p + ($m[0] | {cachedVersion, mediaReady, mediaTotal, mediaMissing, mediaDownloading, mediaDownloadingTotal, mediaFreeMb, lastStuckRecoveryAt} | with_entries(select(.value != null)))
+       + (if $have == "" then {} else {mediaDownloadingBytes: ($have|tonumber)} end)' 2>/dev/null || echo "$payload")"
 fi
 
 # ── Journal and acks ─────────────────────────────────────────────────────────

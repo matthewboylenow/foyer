@@ -10,6 +10,11 @@ const ALLOWED_VIDEO = ['video/mp4', 'video/webm', 'video/quicktime'];
 // viewing distance vs. the prior 100 MB ceiling.
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 15 * 1024 * 1024;
+// A full-screen feature (a memorial scroll, a concert recording) is a
+// different thing from a looping background: it goes to the Pis' disks by
+// hash and plays from there, so Blob egress is paid once per screen.
+const MAX_LARGE_VIDEO_BYTES = 4 * 1024 * 1024 * 1024;
+const ALLOWED_LARGE_VIDEO = ['video/mp4', 'video/quicktime'];
 
 /**
  * Client-upload helper for Vercel Blob. The browser POSTs here to request a
@@ -34,9 +39,11 @@ export async function POST(req: Request) {
     const result = await handleUpload({
       body,
       request: req,
-      onBeforeGenerateToken: async (pathname, clientPayload) => {
+      onBeforeGenerateToken: async (pathname, clientPayload, multipart) => {
         const payload = clientPayload ? (JSON.parse(clientPayload) as { type?: string }) : {};
-        const isVideo = payload.type === 'video';
+        const isLarge = payload.type === 'video-large';
+        const isVideo = payload.type === 'video' || isLarge;
+        if (isLarge && !multipart) throw new Error('Large videos must be uploaded in parts');
 
         // Refuse to mint a token for a path that isn't inside the
         // requesting tenant's folder. The client should be sending
@@ -49,8 +56,8 @@ export async function POST(req: Request) {
         }
 
         return {
-          allowedContentTypes: isVideo ? ALLOWED_VIDEO : ALLOWED_IMAGE,
-          maximumSizeInBytes: isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES,
+          allowedContentTypes: isLarge ? ALLOWED_LARGE_VIDEO : isVideo ? ALLOWED_VIDEO : ALLOWED_IMAGE,
+          maximumSizeInBytes: isLarge ? MAX_LARGE_VIDEO_BYTES : isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES,
           addRandomSuffix: true,
           // Random-suffix URLs never change content, so let browsers and
           // the image optimizer cache them for a year instead of the

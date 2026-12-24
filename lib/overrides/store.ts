@@ -1,7 +1,7 @@
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { groupMapFor } from '@/lib/displays/groups';
-import { collections, overrides, settings, slides, type Override, type OverrideContent, type OverrideRecurrence } from '@/lib/db/schema';
+import { collections, overrides, settings, slides, type Override, type OverrideContent, type OverrideRecurrence, media } from '@/lib/db/schema';
 import { inArray, like } from 'drizzle-orm';
 import { conflictsWith, validRecurrence } from './schedule';
 import { touchPubOverrides } from '@/lib/manifest/pointer';
@@ -13,7 +13,7 @@ import { touchPubOverrides } from '@/lib/manifest/pointer';
 
 export interface OverrideInput {
   name: string;
-  kind: 'slides' | 'collection' | 'url';
+  kind: 'slides' | 'collection' | 'url' | 'video';
   content: OverrideContent;
   targetDisplays: string[];
   priority: number;
@@ -56,6 +56,9 @@ export function parseOverrideInput(body: Record<string, unknown>, targetIds: str
     if ('error' in checked) return checked.error;
     const refreshMin = Number(body.refreshMin);
     content = { kind: 'url', url: checked.url, refreshMin: Number.isFinite(refreshMin) && refreshMin >= 1 ? Math.min(1440, Math.round(refreshMin)) : 60 };
+  } else if (kind === 'video') {
+    if (typeof body.mediaId !== 'string' || !UUID.test(body.mediaId)) return 'Choose an uploaded video';
+    content = { kind: 'video', mediaId: body.mediaId, muted: body.muted === undefined ? true : !!body.muted, fit: body.fit === 'cover' ? 'cover' : 'contain' };
   } else {
     return 'Unknown override kind';
   }
@@ -100,6 +103,13 @@ export function checkWebPageUrl(raw: string): { url: string } | { error: string 
 
 /** Refuse content that points at nothing of this tenant's. */
 export async function checkContentOwnership(tenantId: string, content: OverrideContent): Promise<string | null> {
+  if (content.kind === 'video') {
+    const row = await db.query.media.findFirst({ where: and(eq(media.id, content.mediaId), eq(media.tenantId, tenantId)), columns: { id: true, type: true, sha256: true } });
+    if (!row) return 'That video does not belong to this parish';
+    if (row.type !== 'video') return 'That file is not a video';
+    if (!row.sha256) return 'That video has no checksum yet; upload it again through the override form';
+    return null;
+  }
   if (content.kind === 'slides') {
     const rows = await db.query.slides.findMany({ where: and(eq(slides.tenantId, tenantId), inArray(slides.id, content.slideIds)), columns: { id: true } });
     if (rows.length === 0) return 'None of those slides belongs to this parish';

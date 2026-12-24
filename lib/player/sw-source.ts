@@ -139,6 +139,15 @@ function parseRange(header, size) {
 // A <video> asks for byte ranges. Online, pass through (the CDN answers
 // 206). Offline, slice the cached full body ourselves (a Blob slice is
 // lazy: no copy of a large file in memory).
+// A full-screen feature video is not for the browser cache (it would be
+// stored twice on a Pi, and may not fit at all elsewhere); it plays from
+// the Pi's store or streams.
+const MAX_CACHE_BYTES = 150 * 1024 * 1024;
+function cacheable(res) {
+  const len = Number(res.headers.get('Content-Length') || 0);
+  return res.ok && res.status === 200 && !(len > MAX_CACHE_BYTES);
+}
+
 async function mediaResponse(request) {
   const url = new URL(request.url);
   const range = request.headers.get('range');
@@ -148,7 +157,7 @@ async function mediaResponse(request) {
     const hit = await cache.match(key, { ignoreVary: true });
     if (hit) return hit;
     const res = await fetch(request);
-    if (res.ok && res.status === 200) cache.put(key, res.clone()).catch(() => {});
+    if (cacheable(res)) cache.put(key, res.clone()).catch(() => {});
     return res;
   }
   try {
@@ -247,6 +256,7 @@ async function precache(urls) {
         const key = new Request(u, { method: 'GET' });
         if (await cache.match(key, { ignoreVary: true })) continue;
         const res = await fetchFull(u);
+        if (!cacheable(res)) continue; // too large: it streams, nothing to wait for
         await cache.put(key, res);
       } catch (e) {
         failed.push(u);

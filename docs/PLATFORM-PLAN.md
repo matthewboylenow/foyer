@@ -467,7 +467,7 @@ Each PR passes `pnpm verify`, is reviewed by an independent pass, ships
 to `release` only after the Vercel production branch is `release`
 (prerequisite, your side), and runs on Meaney Hall before anything else.
 
-Status (2026-12-04): PR 1 to PR 8 merged and in production; PR 9 (pilot fix: local media and next/image) open.
+Status (2026-12-24): PR 1 to PR 9 merged and in production; PR 10 (video overrides for the Christmas Memorial Scroll) open.
 
 **Priority 1: deployment safety and agent security**
 - PR 1 `live-store`: `vercel.json` disables deployments from `main`
@@ -552,6 +552,14 @@ Status (2026-12-04): PR 1 to PR 8 merged and in production; PR 9 (pilot fix: loc
   for maintenance mode is deferred.
 
 **Priority 6: usability**
+- PR 10 `video-override`: override kind `video` (one hashed media row →
+  a synthetic `video_loop` slide; migration 0021 adds the template value
+  and `media.duration_sec`); large multipart uploads hashed in the
+  browser; readiness planning (large files wait for the Pi's store or
+  stream, never the browser cache); offline expiry back to the last
+  default playlist; agent 2.4.0 resumable downloads, 30-day grace,
+  download progress, `--import-media`; per-screen override status on the
+  Overrides page.
 - PR 8 `groups-and-bulk`: `display_groups` (migration 0020) with a
   group map in the publication pointer and the display's group ids in the
   version document (`MANIFEST_SCHEMA` 4), so slide and override targets
