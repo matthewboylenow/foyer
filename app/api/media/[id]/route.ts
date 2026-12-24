@@ -7,6 +7,7 @@ import { auth } from '@/lib/auth/config';
 import { logAudit } from '@/lib/auth/session';
 import { getCurrentTenant } from '@/lib/tenant';
 import { getMediaById, getSlidesReferencingMedia, isMediaUsedBySettings } from '@/lib/db/queries';
+import { touchPubOverrides } from '@/lib/manifest/pointer';
 
 export async function DELETE(
   _req: Request,
@@ -53,6 +54,8 @@ export async function DELETE(
   }
 
   await db.delete(media).where(and(eq(media.id, id), eq(media.tenantId, tenant.id)));
+  // A video override that showed this file must rebuild its manifests.
+  await touchPubOverrides(tenant.id).catch(() => {});
 
   await logAudit({
     tenantId: tenant.id,

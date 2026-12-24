@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, or } from 'drizzle-orm';
 import { db } from '@/lib/db/client';
 import { groupMapFor } from '@/lib/displays/groups';
-import { overrides, playlistSnapshots, settings, slides } from '@/lib/db/schema';
+import { overrides, playlistSnapshots, settings, slides, media } from '@/lib/db/schema';
 import { activeOverrideFor, compactOverride, expand, overridesFingerprint, type CompactOverride } from '@/lib/overrides/schedule';
 import { idsForDisplay, type GroupMap } from '@/lib/displays/targets';
 import { live } from '@/lib/live';
@@ -225,13 +225,19 @@ export async function overrideFields(tenantId: string): Promise<LiveFields> {
   const live = ov.filter((o) => o.active);
   const slideIds = live.flatMap((o) => (o.content.kind === 'slides' ? o.content.slideIds : []));
   const collectionIds = live.flatMap((o) => (o.content.kind === 'collection' ? [o.content.collectionId] : []));
+  const videoIds = live.flatMap((o) => (o.content.kind === 'video' ? [o.content.mediaId] : []));
+  // A video override's file: its hash arriving (or changing) must rebuild
+  // the manifests, since that is what the Pis download and verify.
+  const videoRows = videoIds.length
+    ? await db.query.media.findMany({ where: and(eq(media.tenantId, tenantId), inArray(media.id, videoIds)), columns: { id: true, sha256: true, bytes: true } })
+    : [];
   const refs = slideIds.length || collectionIds.length
     ? await db.query.slides.findMany({
         where: and(eq(slides.tenantId, tenantId), or(slideIds.length ? inArray(slides.id, slideIds) : undefined, collectionIds.length ? inArray(slides.collectionId, collectionIds) : undefined)),
         columns: { id: true, updatedAt: true, active: true },
       })
     : [];
-  const fingerprint = [overridesFingerprint(live), ...refs.map((r) => `s:${r.id}:${new Date(r.updatedAt).getTime()}:${r.active ? 1 : 0}`).sort()].join('|');
+  const fingerprint = [overridesFingerprint(live), ...refs.map((r) => `s:${r.id}:${new Date(r.updatedAt).getTime()}:${r.active ? 1 : 0}`).sort(), ...videoRows.map((m) => `m:${m.id}:${m.sha256 ?? ''}:${m.bytes ?? 0}`).sort()].join('|');
   return { overridesVersion: live.length ? fingerprint : '', overrides: live.map(compactOverride), timezone: s?.timezone || 'UTC', groups };
 }
 

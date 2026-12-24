@@ -8,6 +8,8 @@ interface BgVideoStackProps {
   activeUrl: string | null;
   /** How the active video sits in the frame; from the slide's content. */
   fit?: 'cover' | 'contain';
+  /** Play the active video's sound (a video override that asked for it). */
+  audio?: boolean;
   /** The active video's clock stopped and a reload of the element did not help. */
   onStuck?: (url: string) => void;
 }
@@ -24,7 +26,7 @@ interface BgVideoStackProps {
  * frames fills the rest of the screen (see BlurFill) so nothing reads as
  * a small band in the middle.
  */
-export function BgVideoStack({ urls, activeUrl, fit = 'cover', onStuck }: BgVideoStackProps) {
+export function BgVideoStack({ urls, activeUrl, fit = 'cover', audio = false, onStuck }: BgVideoStackProps) {
   const [els, setEls] = useState<Record<string, HTMLVideoElement | null>>({});
   const register = useCallback((url: string, el: HTMLVideoElement | null) => {
     setEls((prev) => (prev[url] === el ? prev : { ...prev, [url]: el }));
@@ -34,7 +36,7 @@ export function BgVideoStack({ urls, activeUrl, fit = 'cover', onStuck }: BgVide
     <div className="absolute inset-0 overflow-hidden pointer-events-none">
       {fit === 'contain' && activeUrl && <BlurFill video={els[activeUrl] ?? null} />}
       {urls.map((url) => (
-        <BgVideoEl key={url} url={url} active={url === activeUrl} fit={fit} onElement={register} onStuck={onStuck} />
+        <BgVideoEl key={url} url={url} active={url === activeUrl} fit={fit} audio={audio && url === activeUrl} onElement={register} onStuck={onStuck} />
       ))}
     </div>
   );
@@ -44,12 +46,14 @@ function BgVideoEl({
   url,
   active,
   fit,
+  audio,
   onElement,
   onStuck,
 }: {
   url: string;
   active: boolean;
   fit: 'cover' | 'contain';
+  audio: boolean;
   onElement: (url: string, el: HTMLVideoElement | null) => void;
   onStuck?: (url: string) => void;
 }) {
@@ -92,13 +96,24 @@ function BgVideoEl({
     return () => onElement(url, null);
   }, [url, onElement]);
 
+  // The muted attribute alone does not change a playing element; set the
+  // property too.
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.muted = !audio;
+  }, [audio]);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     if (active) {
       void el.play().catch(() => {
-        /* autoplay may be denied on first user-less load; the next cycle
-           will retry once the element has been seen. */
+        // Autoplay with sound is refused outside the kiosk: play silently
+        // rather than show a black screen. (A silent refusal retries next cycle.)
+        if (!el.muted) {
+          el.muted = true;
+          void el.play().catch(() => {});
+        }
       });
     } else {
       el.pause();
@@ -109,7 +124,7 @@ function BgVideoEl({
     <video
       ref={ref}
       src={url}
-      muted
+      muted={!audio}
       loop
       playsInline
       preload="auto"

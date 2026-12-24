@@ -21,12 +21,17 @@ vi.mock('@/lib/db/client', () => ({
       overrides: { findFirst: async () => { neonCalls.push('overrides'); return state.overrides[0] ?? undefined; } },
       slides: { findMany: async () => { neonCalls.push('slides'); return state.liveSlides; } },
       media: {
+        findFirst: async () => {
+          neonCalls.push('media');
+          return state.videoRow;
+        },
         findMany: async () => {
           neonCalls.push('media');
           return [
             { id: 'm-logo', blobUrl: '/media/logo.png', sha256: null, bytes: null },
             { id: 'm-bg', blobUrl: '/media/bg.jpg', sha256: 'b'.repeat(64), bytes: 1234 },
             { id: 'm-later', blobUrl: '/media/later.mp4', sha256: 'c'.repeat(64), bytes: 99 },
+            { id: 'm-scroll', blobUrl: 'https://x.public.blob.vercel-storage.com/scroll.mp4', sha256: 'd'.repeat(64), bytes: 900_000_000 },
           ];
         },
       },
@@ -143,6 +148,24 @@ describe('manifest builder', () => {
     expect(plain!.override).toBeNull();
     expect(plain!.slides.map((s) => s.id)).toEqual(['a', 'e']);
     expect(neonCalls).not.toContain('overrides');
+  });
+
+  it('a video override is one looping video_loop slide whose file is listed with its hash', async () => {
+    state.videoRow = { id: 'm-scroll', type: 'video' };
+    state.overrides = [{ id: 'ov', tenantId: 't', name: 'Memorial Scroll', kind: 'video', content: { kind: 'video', mediaId: 'm-scroll', muted: true, fit: 'contain' }, targetDisplays: [], priority: 75, startAt: null, endAt: new Date('2027-01-04T05:00:00Z'), recurrence: null, active: true, endedAt: null, createdAt: new Date() }];
+    const m = await buildManifestFromNeon(doc({ overrideId: 'ov', overrides: 'fp' }));
+    expect(m!.slides.map((s) => s.templateType)).toEqual(['video_loop']);
+    expect(m!.slides[0].resolvedMedia).toEqual({ bgVideoUrl: 'https://x.public.blob.vercel-storage.com/scroll.mp4' });
+    expect(m!.slides[0].content).toMatchObject({ templateType: 'video_loop', bgVideoFit: 'contain', audio: false });
+    expect(m!.media).toContainEqual({ url: 'https://x.public.blob.vercel-storage.com/scroll.mp4', sha256: 'd'.repeat(64), bytes: 900_000_000, ext: 'mp4' });
+    expect(m!.override).toMatchObject({ id: 'ov', endsAt: '2027-01-04T05:00:00.000Z', empty: false });
+    // A foreign or missing video row resolves to nothing: the default content plays.
+    state.videoRow = undefined;
+    const none = await buildManifestFromNeon(doc({ overrideId: 'ov', overrides: 'fp2' }));
+    expect(none!.slides.map((s) => s.id)).toEqual(['a', 'e']);
+    expect(none!.override).toMatchObject({ id: 'ov', empty: true });
+    // After the end the document names no override and the playlist is back.
+    expect((await buildManifestFromNeon(doc({ overrideId: '', overrides: '' })))!.override).toBeNull();
   });
 
   it('an override that resolves to nothing falls back to the default content and says so', async () => {

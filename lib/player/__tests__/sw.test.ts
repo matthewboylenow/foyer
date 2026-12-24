@@ -168,6 +168,29 @@ describe('player service worker', () => {
     expect(full!.status).toBe(200);
   });
 
+  it('a large cached file answers ranges as a stream, never materialised whole', async () => {
+    const size = 40 * 1024 * 1024;
+    const big = new Uint8Array(size);
+    for (let i = 0; i < size; i += 4096) big[i] = (i / 4096) % 251;
+    s.network['https://foyer.test/media/scroll.mp4'] = () => new Response(big, { headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(size) } });
+    await s.dispatchMessage({ type: 'precache', id: 8, urls: ['https://foyer.test/media/scroll.mp4'] });
+    delete s.network['https://foyer.test/media/scroll.mp4'];
+    const whole = await s.dispatchFetch(new Request('https://foyer.test/media/scroll.mp4', { headers: { Range: 'bytes=0-' } }));
+    expect(whole!.status).toBe(206);
+    expect(whole!.headers.get('Content-Range')).toBe(`bytes 0-${size - 1}/${size}`);
+    expect((await whole!.arrayBuffer()).byteLength).toBe(size);
+    const from = 1000;
+    const later = await s.dispatchFetch(new Request('https://foyer.test/media/scroll.mp4', { headers: { Range: `bytes=${from}-` } }));
+    expect(later!.headers.get('Content-Length')).toBe(String(size - from));
+    const got = new Uint8Array(await later!.arrayBuffer());
+    expect(got.byteLength).toBe(size - from);
+    expect(got[4096 - from]).toBe(1);
+    expect(got[8192 - from]).toBe(2);
+    expect(got[got.length - 1]).toBe(big[size - 1]);
+    const small = await s.dispatchFetch(new Request('https://foyer.test/media/scroll.mp4', { headers: { Range: 'bytes=8192-8195' } }));
+    expect(new Uint8Array(await small!.arrayBuffer())).toEqual(big.slice(8192, 8196));
+  }, 30_000);
+
   it('cache-shell caches an open page on request and clear drops everything', async () => {
     s.network[DISPLAY] = html('player');
     const r = await s.dispatchMessage({ type: 'cache-shell', id: 1, url: DISPLAY });

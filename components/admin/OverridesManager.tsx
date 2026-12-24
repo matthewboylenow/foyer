@@ -8,15 +8,26 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { TargetPicker, describeTargets, type TargetGroup } from './TargetPicker';
+import { LargeVideoUpload, type UploadedVideo } from './LargeVideoUpload';
+import { OverrideScreens, useScreenStatuses } from './OverrideScreens';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import type { OverrideContent, OverrideRecurrence } from '@/lib/db/schema';
 import { overrideInEffect } from '@/lib/overrides/schedule';
 
+export interface VideoChoice {
+  id: string;
+  blobUrl: string;
+  filename: string;
+  bytes: number | null;
+  durationSec: number | null;
+  sha256: string | null;
+}
+
 export interface OverrideRow {
   id: string;
   name: string;
-  kind: 'slides' | 'collection' | 'url';
+  kind: 'slides' | 'collection' | 'url' | 'video';
   content: OverrideContent;
   targetDisplays: string[];
   priority: number;
@@ -36,6 +47,8 @@ interface Props {
   groups?: TargetGroup[];
   slides: { id: string; title: string; templateType: string; active: boolean }[];
   collections: { id: string; name: string }[];
+  /** Uploaded videos a video override can show. */
+  videos?: VideoChoice[];
   zone: string;
 }
 
@@ -62,8 +75,11 @@ function fromLocalInput(v: string): string | null {
 type Draft = {
   id?: string;
   name: string;
-  kind: 'slides' | 'collection' | 'url';
+  kind: 'slides' | 'collection' | 'url' | 'video';
   slideIds: string[];
+  mediaId: string;
+  muted: boolean;
+  fit: 'cover' | 'contain';
   collectionId: string;
   url: string;
   refreshMin: number;
@@ -79,7 +95,7 @@ type Draft = {
   revive?: boolean;
 };
 
-const blank: Draft = { name: '', kind: 'slides', slideIds: [], collectionId: '', url: '', refreshMin: 60, targetDisplays: [], priority: 50, startAt: '', endAt: '', recurring: false, days: [], start: '18:00', end: '20:00', active: true };
+const blank: Draft = { name: '', kind: 'slides', slideIds: [], mediaId: '', muted: true, fit: 'contain', collectionId: '', url: '', refreshMin: 60, targetDisplays: [], priority: 50, startAt: '', endAt: '', recurring: false, days: [], start: '18:00', end: '20:00', active: true };
 
 function toDraft(o: OverrideRow): Draft {
   return {
@@ -88,6 +104,9 @@ function toDraft(o: OverrideRow): Draft {
     collectionId: o.content.kind === 'collection' ? o.content.collectionId : '',
     url: o.content.kind === 'url' ? o.content.url : '',
     refreshMin: o.content.kind === 'url' ? (o.content.refreshMin ?? 60) : 60,
+    mediaId: o.content.kind === 'video' ? o.content.mediaId : '',
+    muted: o.content.kind === 'video' ? o.content.muted : true,
+    fit: o.content.kind === 'video' ? o.content.fit : 'contain',
     targetDisplays: o.targetDisplays ?? [], priority: o.priority,
     startAt: toLocalInput(o.startAt), endAt: toLocalInput(o.endAt),
     recurring: !!o.recurrence, days: o.recurrence?.days ?? [], start: o.recurrence?.start ?? '18:00', end: o.recurrence?.end ?? '20:00',
@@ -106,9 +125,14 @@ function status(o: OverrideRow, now: number, zone: string): { label: string; ton
   return { label: 'Live now', tone: 'live' };
 }
 
-export function OverridesManager({ initial, displays, groups = [], slides, collections, zone }: Props) {
+export function OverridesManager({ initial, displays, groups = [], slides, collections, videos: initialVideos = [], zone }: Props) {
   const router = useRouter();
   const [rows, setRows] = useState(initial);
+  const [videos, setVideos] = useState<VideoChoice[]>(initialVideos);
+  // Live per-screen state for anything on or coming up (the Displays
+  // status, from the live store; polled only while this page is open).
+  const watching = initial.some((o) => o.active && !o.endedAt && (!o.endAt || Date.parse(o.endAt) > Date.now()));
+  const statuses = useScreenStatuses(watching);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [emergency, setEmergency] = useState<{ headline: string; body: string; durationMin: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -127,6 +151,7 @@ export function OverridesManager({ initial, displays, groups = [], slides, colle
       const body = {
         revive: draft.revive === true,
         name: draft.name, kind: draft.kind, slideIds: draft.slideIds, collectionId: draft.collectionId || undefined, url: draft.url, refreshMin: draft.refreshMin,
+        mediaId: draft.mediaId || undefined, muted: draft.muted, fit: draft.fit,
         targetDisplays: draft.targetDisplays, priority: draft.priority,
         startAt: fromLocalInput(draft.startAt), endAt: fromLocalInput(draft.endAt),
         recurrence: draft.recurring ? { days: draft.days, start: draft.start, end: draft.end } : null,
@@ -247,10 +272,10 @@ export function OverridesManager({ initial, displays, groups = [], slides, colle
           <div className="space-y-1">
             <Label>What to show</Label>
             <div className="flex gap-3 text-sm">
-              {(['slides', 'collection', 'url'] as const).map((k) => (
+              {(['slides', 'collection', 'url', 'video'] as const).map((k) => (
                 <label key={k} className="flex items-center gap-1">
                   <input type="radio" checked={draft.kind === k} onChange={() => setDraft({ ...draft, kind: k })} />
-                  {k === 'slides' ? 'Chosen slides' : k === 'collection' ? 'A collection' : 'A web page'}
+                  {k === 'slides' ? 'Chosen slides' : k === 'collection' ? 'A collection' : k === 'url' ? 'A web page' : 'A video, full screen'}
                 </label>
               ))}
             </div>
@@ -271,6 +296,37 @@ export function OverridesManager({ initial, displays, groups = [], slides, colle
               <option value="">Choose a collection…</option>
               {collections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
+          )}
+          {draft.kind === 'video' && (
+            <div className="space-y-3 rounded-md border border-navy/10 p-3">
+              {videos.length > 0 && (
+                <div className="space-y-1">
+                  <Label>Video</Label>
+                  <select className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm" value={draft.mediaId} onChange={(e) => setDraft({ ...draft, mediaId: e.target.value })}>
+                    <option value="">Choose an uploaded video…</option>
+                    {videos.map((v) => (
+                      <option key={v.id} value={v.id} disabled={!v.sha256}>
+                        {v.filename}{v.bytes ? ` · ${Math.round(v.bytes / 1048576)} MB` : ''}{v.durationSec ? ` · ${Math.floor(v.durationSec / 60)}:${String(Math.round(v.durationSec % 60)).padStart(2, '0')}` : ''}{v.sha256 ? '' : ' · no checksum yet'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="space-y-1">
+                <Label>{videos.length > 0 ? 'Or upload a new one' : 'Upload the video'}</Label>
+                <LargeVideoUpload onUploaded={(v: UploadedVideo) => { setVideos((prev) => [{ id: v.id, blobUrl: v.blobUrl, filename: v.filename, bytes: v.bytes, durationSec: v.durationSec, sha256: v.sha256 }, ...prev]); setDraft((d) => (d ? { ...d, mediaId: v.id } : d)); toast.success('Video uploaded and checksummed'); }} />
+              </div>
+              <div className="flex flex-wrap gap-4 text-sm">
+                <label className="flex items-center gap-2"><Switch checked={!draft.muted} onCheckedChange={(v) => setDraft({ ...draft, muted: !v })} /> Play its sound</label>
+                <label className="flex items-center gap-1">
+                  <input type="radio" checked={draft.fit === 'contain'} onChange={() => setDraft({ ...draft, fit: 'contain' })} /> Show the whole picture
+                </label>
+                <label className="flex items-center gap-1">
+                  <input type="radio" checked={draft.fit === 'cover'} onChange={() => setDraft({ ...draft, fit: 'cover' })} /> Fill the screen (may crop)
+                </label>
+              </div>
+              <p className="text-xs text-navy/55">It loops full screen for the whole window and beats the usual playlist and any default web page. Each screen switches to it as soon as it has the whole file; the screens list below shows each one&rsquo;s progress.</p>
+            </div>
           )}
           {draft.kind === 'url' && (
             <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3">
@@ -345,13 +401,22 @@ export function OverridesManager({ initial, displays, groups = [], slides, colle
                         <span className="text-xs text-navy/50">priority {o.priority}</span>
                       </div>
                       <p className="text-xs text-navy/60 mt-1">
-                        {o.kind === 'url' ? `Web page ${o.content.kind === 'url' ? o.content.url : ''}` : o.kind === 'collection' ? `Collection ${collections.find((c) => c.id === (o.content.kind === 'collection' ? o.content.collectionId : ''))?.name ?? ''}` : `${o.content.kind === 'slides' ? o.content.slideIds.length : 0} slide(s)`}
+                        {o.kind === 'video' ? `Video ${videos.find((v) => v.id === (o.content.kind === 'video' ? o.content.mediaId : ''))?.filename ?? ''}${o.content.kind === 'video' ? (o.content.muted ? ', silent' : ', with sound') : ''}` : o.kind === 'url' ? `Web page ${o.content.kind === 'url' ? o.content.url : ''}` : o.kind === 'collection' ? `Collection ${collections.find((c) => c.id === (o.content.kind === 'collection' ? o.content.collectionId : ''))?.name ?? ''}` : `${o.content.kind === 'slides' ? o.content.slideIds.length : 0} slide(s)`}
                         {' · '}
                         {describeTargets(o.targetDisplays, displays, groups)}
                         {o.recurrence ? ` · ${o.recurrence.days.map((d) => DAYS[d]).join(' ')} ${o.recurrence.start}–${o.recurrence.end}` : ''}
                         {o.startAt || o.endAt ? ` · ${o.startAt ? fmt(o.startAt, zone) : 'now'} → ${o.endAt ? fmt(o.endAt, zone) : 'until ended'}` : ' · until ended'}
                         {o.endedAt ? ` · ended ${fmt(o.endedAt, zone)}` : ''}
                       </p>
+                      {(st.tone === 'live' || st.tone === 'soon') && (
+                        <OverrideScreens
+                          override={{ id: o.id, active: o.active, startAt: o.startAt, endAt: o.endAt, endedAt: o.endedAt, mediaUrl: o.content.kind === 'video' ? (videos.find((v) => v.id === (o.content as { mediaId: string }).mediaId)?.blobUrl ?? null) : null }}
+                          targetDisplays={o.targetDisplays}
+                          displays={displays}
+                          groups={groups}
+                          statuses={statuses}
+                        />
+                      )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       {st.tone === 'live' && (

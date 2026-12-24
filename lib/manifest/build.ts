@@ -209,6 +209,21 @@ export async function buildManifestFromNeon(doc: VersionDoc): Promise<Manifest |
 
 type Picked = SnapshotSlide & { _effective: SlideContent };
 
+/** A synthetic slide carrying one looping video (video_loop template): the
+ *  media id goes through the ordinary bgVideoMediaId path, so the manifest
+ *  lists the file with its hash and the Pis keep it on disk. */
+function videoSlide(id: string, title: string, c: { mediaId: string; muted: boolean; fit: 'cover' | 'contain' }, at: Date): Picked {
+  const content: SlideContent = { templateType: 'video_loop', bgVideoMediaId: c.mediaId, bgVideoFit: c.fit, audio: !c.muted };
+  const iso = at.toISOString();
+  return {
+    id, title, templateType: 'video_loop', content, contentLandscape: content,
+    scheduleType: 'evergreen', startAt: null, endAt: null, targetDisplays: [], active: true, weight: 1,
+    priority: false, pin: null, durationOverrideSec: 3600, collectionId: null, displayOrder: 0, sourceId: null,
+    createdAt: iso, updatedAt: iso, createdBy: null, updatedBy: null, tenantId: '',
+    _effective: content,
+  } as unknown as Picked;
+}
+
 /** A synthetic slide carrying a web page (external_url template). */
 function urlSlide(id: string, title: string, url: string, refreshMin: number | undefined, at: Date): Picked {
   const content: SlideContent = { templateType: 'external_url', url, refreshMin };
@@ -229,6 +244,13 @@ function urlSlide(id: string, title: string, url: string, refreshMin: number | u
 async function overrideSlides(o: Override, tenantId: string, orientation: SlideOrientation, at: Date): Promise<Picked[]> {
   const c = o.content;
   if (c.kind === 'url') return [urlSlide(`override:${o.id}`, o.name, c.url, c.refreshMin, at)];
+  if (c.kind === 'video') {
+    // Only this tenant's video; a missing or foreign row resolves to nothing
+    // (the default content plays and the dashboard says "empty").
+    const m = await db.query.media.findFirst({ where: and(eq(media.id, c.mediaId), eq(media.tenantId, tenantId)), columns: { id: true, type: true } });
+    if (!m || m.type !== 'video') return [];
+    return [videoSlide(`override:${o.id}`, o.name, c, at)];
+  }
   const rows = c.kind === 'slides'
     ? (c.slideIds.length ? await db.query.slides.findMany({ where: and(eq(slidesTable.tenantId, tenantId), inArray(slidesTable.id, c.slideIds)) }) : [])
     : await db.query.slides.findMany({ where: and(eq(slidesTable.tenantId, tenantId), eq(slidesTable.collectionId, c.collectionId)), orderBy: (t, { asc }) => [asc(t.displayOrder), asc(t.createdAt), asc(t.id)] });

@@ -60,6 +60,8 @@ export interface DisplayStatusPayload {
   playerErrors: { hour: number; lastAt: string | null; lastMessage: string | null };
   /** The browser's viewport as last reported by the heartbeat. */
   viewport: DisplayViewport | null;
+  /** The manifest version the player last said it was playing. */
+  playerVersion: string | null;
   /** True while Redis is unreachable and live state is served from Neon. */
   degraded: boolean;
   /** Enrolled devices on this display (agent v2), with their own liveness and command timeline. */
@@ -345,6 +347,7 @@ export async function GET() {
       orientation,
       hardware: (d.hardware === 'pi' || d.hardware === 'optisigns' ? d.hardware : displayDevices.some((dv) => dv.kind === 'pi') ? 'pi' : 'browser'),
       status: playerStatus(lastBeat, now),
+      playerVersion: liveState?.activeVersion ?? null,
       lastHeartbeatAt: iso(lastBeat),
       offlineSince: iso(d.offlineSince),
       currentSlideStartedAt: iso(liveState?.slideSince ?? null),

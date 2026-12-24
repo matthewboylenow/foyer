@@ -95,6 +95,9 @@ function defaultContent(templateType: TemplateKey): SlideContent {
       return { templateType, fit: 'contain', caption: '' };
     case 'external_url':
       return { templateType, url: '', refreshMin: 60 };
+    case 'video_loop':
+      // Made by the builder for a video override; never edited here.
+      return { templateType, bgVideoMediaId: '', bgVideoFit: 'contain', audio: false };
   }
 }
 

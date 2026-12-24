@@ -68,6 +68,20 @@ Recurring rules are evaluated in the tenant's `settings.timezone`; never
 in the server's zone. A web page a screen shows is https and never this
 app itself (`checkWebPageUrl`).
 
+**Video overrides** (`kind: 'video'`): one media row (type video, with a
+`sha256`) becomes a synthetic `video_loop` slide; the file rides in the
+manifest's `media` list like any other, so the Pis download and verify it
+and the player plays it from the local store. Large files (over
+`LARGE_MEDIA_BYTES`, `lib/player/readiness.ts`) never enter the browser
+cache: on a Pi the playlist waits until the store has the file (one-minute
+retries), elsewhere it streams; the service worker refuses to cache them.
+A large upload is hashed in the browser (`lib/media/hash-file.ts`) and the
+hash is accepted by `POST /api/media` once the stored size matches; the Pi
+is the integrity gate. The player keeps the last playlist without an
+override (`lastDefault.v1`) and, when an override's `endsAt` passes while
+the server cannot be reached, goes back to it on its own. The media row's
+hash is part of the override fingerprint (`overrideFields`).
+
 **Display groups** (`display_groups`, `lib/displays`): a slide's or
 override's `targetDisplays` may hold group ids as well as display ids
 (UUIDs never collide). Membership is never copied into slides: the pointer
@@ -88,7 +102,11 @@ Neon reads in `lib/displays/groups.ts`.
 Media rows carry `sha256` and `bytes`; the manifest lists them with an
 `ext`, and Raspberry Pis store and verify files by hash
 (`public/pi/foyer-agent.sh --sync-media`, served by
-`public/pi/foyer-media-server.py`). Register uploads through
+`public/pi/foyer-media-server.py`). Downloads resume (`curl -C -`; a
+dropped transfer keeps its `.part`), only a complete file with the wrong
+hash is discarded, and a file is never in place until verified; files no
+manifest has needed for 30 days are removed. `--import-media FILE [SHA]`
+puts a hand-carried file into the store under its hash. Register uploads through
 `POST /api/media` so the hash is computed; never point a media row at a
 URL whose bytes can change. Every file under `public/pi/` that a device
 installs must be in `RELEASE_FILES` (`lib/devices/release.ts`), and any

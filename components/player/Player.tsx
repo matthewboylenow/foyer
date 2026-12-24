@@ -10,7 +10,8 @@ import { ManifestTheme } from './ManifestTheme';
 import type { ManifestTheme as Theme } from '@/lib/manifest/build';
 import { precacheMedia } from '@/lib/player/sw-client';
 import { mediaUrlsOf } from '@/lib/player/media';
-import { localMediaMap, remapResolved, isLocalMediaUrl, isLocalMediaRequest, localMediaFailed, type ManifestMediaEntry } from '@/lib/player/local-media';
+import { localMediaMap, remapResolved, isLocalMediaUrl, isLocalMediaRequest, localMediaFailed, localStorePresent, type ManifestMediaEntry } from '@/lib/player/local-media';
+import { planReadiness, holdFor, msUntilOverrideEnd, usableDefault } from '@/lib/player/readiness';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
 import { reportError } from '@/lib/reportError';
@@ -52,12 +53,18 @@ type ApiResponse = {
   version?: string | null;
   /** Tenant theme shipped with the manifest (lib/manifest/build.ts). */
   theme?: Theme | null;
+  /** The override this playlist is (lib/manifest/build.ts), for offline expiry. */
+  override?: { id: string; name?: string; endsAt: string | null; empty?: boolean } | null;
+  displayId?: string;
 };
 
 // The manifest shape ({ orientation, slides, version, theme?, quietHours? })
 // is a superset of the v1 cache entry, so old entries still load (theme
 // falls back to the defaults until the next fetch).
 const CACHE_KEY_PREFIX = 'lastFetch.v1';
+/** The last playlist with no override: what the screen goes back to if an
+ *  override ends while the server cannot be reached. */
+const DEFAULT_KEY_PREFIX = 'lastDefault.v1';
 // The heartbeat (every HEARTBEAT_MS) carries the server's playlist version,
 // so we only fetch the playlist when it changes. The poll below is a
 // safety net for the case where heartbeats fail but GETs succeed; it asks
@@ -96,8 +103,6 @@ const POLL_INTERVAL_MS = 15 * 60_000;
 /** How long a new playlist may take to get its media cached before we give
  *  up on it for now and keep playing the one we have. */
 const MEDIA_READY_MS = 90_000;
-/** After a playlist's media failed to cache, how long before trying it again. */
-const HOLD_RETRY_MS = 10 * 60_000;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 function loadFromCache(displayId: string): ApiResponse | null {
@@ -109,6 +114,52 @@ function loadFromCache(displayId: string): ApiResponse | null {
     return data;
   } catch {
     return null;
+  }
+}
+
+function loadDefault(displayId: string): ApiResponse | null {
+  try {
+    const raw = localStorage.getItem(`${DEFAULT_KEY_PREFIX}:${displayId}`);
+    return raw ? (JSON.parse(raw) as { data: ApiResponse }).data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Remember a playlist as the default when it carries no override; keep the
+ *  previous default while an override is on. */
+function noteDefault(displayId: string, data: ApiResponse) {
+  if (data.override) return;
+  try {
+    localStorage.setItem(`${DEFAULT_KEY_PREFIX}:${displayId}`, JSON.stringify({ data, savedAt: Date.now() }));
+  } catch {
+    /* quota: the override simply will not expire offline */
+  }
+}
+
+/** A screen whose first playlist on this build is already an override has
+ *  no default to fall back to offline: fetch the display's no-override
+ *  playlist once and keep it (its small media is cached in the background). */
+let ensuringDefault = false;
+async function ensureDefaultSaved(displayId: string, data: ApiResponse) {
+  if (!data.override || loadDefault(displayId) || ensuringDefault) return;
+  ensuringDefault = true;
+  try {
+    const res = await fetch(`/api/display/${displayId}?resolve=1&default=1`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const { url } = (await res.json()) as { url?: string };
+    if (!url) return;
+    const m = await fetch(url);
+    if (!m.ok) return;
+    const def = (await m.json()) as ApiResponse;
+    if (def.override || !Array.isArray(def.slides) || def.slides.length === 0) return;
+    noteDefault(displayId, def);
+    const local = await localMediaMap(def.media ?? []);
+    void precacheMedia(planReadiness(mediaUrlsOf(def), def.media, new Set(local.keys()), true).precache, 10 * 60_000);
+  } catch {
+    /* next refetch tries again */
+  } finally {
+    ensuringDefault = false;
   }
 }
 
@@ -252,6 +303,8 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
         if (data) {
           if (data.slides.length > 0) {
             saveToCache(displayId, data);
+            noteDefault(displayId, data);
+            void ensureDefaultSaved(displayId, data);
             // Nothing to lose on a first load: show it now, cache its media
             // in the background so a later offline reload has everything.
             void precacheMedia(mediaUrlsOf(data), MEDIA_READY_MS);
@@ -310,20 +363,32 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       if (slidesHaveChanged(slidesRef.current, data.slides)) {
         const current = mediaUrlsOf({ slides: data.slides });
         const all = mediaUrlsOf(data);
-        const failed = await precacheMedia(current, MEDIA_READY_MS);
+        // What the Pi's own store already has needs no caching; a large
+        // file never goes into the browser cache (it waits for the store,
+        // or streams where there is none).
+        const local = await localMediaMap(data.media ?? []);
+        const plan = planReadiness(current, data.media, new Set(local.keys()), local.size > 0 || (await localStorePresent()));
+        const failed = (await precacheMedia(plan.precache, MEDIA_READY_MS)) ?? [];
+        // Without a store (a browser screen) a large file is fetched into the
+        // browser cache in the background so the loops after the first do
+        // not stream it again; the first plays from the network meanwhile.
+        if (plan.stream.length > 0) void precacheMedia(plan.stream, 30 * 60_000, { large: true });
         const upcoming = all.filter((u) => !current.includes(u));
-        if (upcoming.length > 0) void precacheMedia(upcoming, 10 * 60_000);
-        if (failed && failed.length > 0) {
+        if (upcoming.length > 0) void precacheMedia(planReadiness(upcoming, data.media, new Set(local.keys()), true).precache, 10 * 60_000);
+        const notReady = [...failed, ...plan.awaitLocal];
+        if (notReady.length > 0) {
           const v = data.version ?? null;
           if (!hold || hold.version !== v) {
             reportError({
               source: 'player',
-              message: `Holding playlist ${v ?? '(unversioned)'}: ${failed.length} media file${failed.length === 1 ? '' : 's'} not ready`,
+              message: plan.awaitLocal.length > 0 && failed.length === 0
+                ? `Waiting for the device to finish downloading ${plan.awaitLocal.length} large file${plan.awaitLocal.length === 1 ? '' : 's'} for playlist ${v ?? '(unversioned)'}`
+                : `Holding playlist ${v ?? '(unversioned)'}: ${notReady.length} media file${notReady.length === 1 ? '' : 's'} not ready`,
               displayId,
-              context: { version: v, failed: failed.slice(0, 10) },
+              context: { version: v, failed: notReady.slice(0, 10) },
             });
           }
-          holdRef.current = { version: v, until: Date.now() + HOLD_RETRY_MS };
+          holdRef.current = { version: v, until: Date.now() + holdFor(plan, failed) };
           return;
         }
       }
@@ -334,13 +399,29 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
       // Orientation can change live if the admin flips a display; update
       // immediately so subsequent renders use the new aspect / templates.
       setOrientation((prev) => (data.orientation !== prev ? data.orientation : prev));
+      const previous = lastDataRef.current;
       lastDataRef.current = data;
       if (slidesHaveChanged(slidesRef.current, data.slides)) {
-        queuedSlidesRef.current = await forScreen(data);
+        const shown = await forScreen(data);
+        // An override starting or ending, or a screen on a single slide (a
+        // looping video, a web page), cannot wait for a loop boundary that
+        // may be an hour away or never come: swap now. Ordinary playlist
+        // edits still wait for the boundary so a slide is never cut short.
+        const overrideChanged = (data.override?.id ?? null) !== (previous?.override?.id ?? null);
+        if (overrideChanged || slidesRef.current.length <= 1 || shown.length <= 1) {
+          queuedSlidesRef.current = null;
+          setSlides(shown);
+          setPool(buildShuffledPool(shown));
+          setCurrentIndex(0);
+        } else {
+          queuedSlidesRef.current = shown;
+        }
       }
       // Theme and orientation changes count too: an offline reload must
       // come back with what is on screen now.
       saveToCache(displayId, data);
+      noteDefault(displayId, data);
+      void ensureDefaultSaved(displayId, data);
     } catch {
       // network blip — continue from current data
     } finally {
@@ -475,6 +556,52 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     },
     [displayId, banSlide],
   );
+
+  // Offline expiry: when the override this playlist is reaches its end and
+  // the server cannot be asked for the next version, go back to the last
+  // playlist that had no override (kept in localStorage). Online, the
+  // heartbeat brings the new version within a minute anyway; this timer
+  // only asks a little sooner.
+  const [overrideEndTick, setOverrideEndTick] = useState(0);
+  useEffect(() => {
+    const data = lastDataRef.current;
+    const wait = msUntilOverrideEnd(data?.override, Date.now());
+    if (wait === null) return;
+    // Browsers clamp timers past ~24.8 days to zero: re-arm instead.
+    const MAX_DELAY = 2_000_000_000;
+    const t = setTimeout(async () => {
+      const ended = lastDataRef.current;
+      if (!ended?.override || ended.override.id !== data?.override?.id) return;
+      if ((msUntilOverrideEnd(ended.override, Date.now()) ?? 0) > 0) {
+        setOverrideEndTick((n) => n + 1); // not yet: arm the next stretch
+        return;
+      }
+      const fresh = await fetchPlaylist(displayId, null).catch(() => null);
+      if (fresh && fresh.version && fresh.version !== versionRef.current) {
+        void refetch(fresh.version);
+        return;
+      }
+      if (fresh) return; // the server still says this version: trust it
+      const saved = loadDefault(displayId);
+      if (!usableDefault(saved, displayId)) return;
+      reportError({ source: 'player', message: `Override "${ended.override.name ?? ended.override.id}" ended while offline; showing the last default playlist`, displayId, context: { override: ended.override.id } });
+      lastDataRef.current = saved;
+      saveToCache(displayId, saved);
+      versionRef.current = saved.version ?? null;
+      quietRef.current = saved.quietHours ?? null;
+      setTheme(saved.theme ?? null);
+      setOrientation(saved.orientation);
+      const shown = await forScreen(saved);
+      queuedSlidesRef.current = null;
+      setSlides(shown);
+      setPool(buildShuffledPool(shown));
+      setCurrentIndex(0);
+      setOverrideEndTick((n) => n + 1);
+    }, Math.min(wait + 2000, MAX_DELAY));
+    return () => clearTimeout(t);
+    // Re-armed whenever the playlist on screen changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slides, displayId, overrideEndTick]);
 
   // Nightly reload at 3 AM Eastern
   useEffect(() => {
@@ -631,6 +758,8 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   const currentVideoUrl = resolved.bgVideoUrl ?? null;
   const currentVideoFit =
     (current.content as { bgVideoFit?: 'cover' | 'contain' } | null)?.bgVideoFit ?? 'cover';
+  // A video override may ask for its audio; every other background video is silent.
+  const currentVideoAudio = (current.content as { audio?: boolean } | null)?.audio === true;
 
   // Everything on screen lives inside the design canvas (see FitCanvas),
   // so a TV that reports a 540×960 viewport shows exactly what the admin
@@ -640,7 +769,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     <div className="relative w-full h-full bg-navy-900">
       <ManifestTheme theme={theme} />
       <FitCanvas orientation={orientation}>
-        <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} onStuck={onVideoStuck} />
+        <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} audio={currentVideoAudio} onStuck={onVideoStuck} />
         <SlideFrame
           slideId={`${current.id}-${currentIndex}`}
           holdMs={holdMs}

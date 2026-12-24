@@ -7,8 +7,9 @@ import { SanctuaryCandle } from './SanctuaryCandle';
 import { AppPromo } from './AppPromo';
 import { Poster } from './Poster';
 import { ExternalUrl } from './ExternalUrl';
+import { VideoLoop } from './VideoLoop';
 
-export { ParishIdentity, WelcomeQuote, General, MassSchedule, WeeklyAssociation, SanctuaryCandle, AppPromo, Poster, ExternalUrl };
+export { ParishIdentity, WelcomeQuote, General, MassSchedule, WeeklyAssociation, SanctuaryCandle, AppPromo, Poster, ExternalUrl, VideoLoop };
 
 export const templates = {
   parish_identity: {
@@ -75,6 +76,15 @@ export const templates = {
     defaultWeight: 1.0,
     label: 'Web page',
     description: 'A live web page full screen: the Prayer Wall, a livestream page, a parish site.',
+  },
+  video_loop: {
+    component: VideoLoop,
+    // One video, looping, for as long as the override lasts; the player's
+    // single-slide rule means the duration only matters in a rotation.
+    defaultDurationSec: 3600,
+    defaultWeight: 1.0,
+    label: 'Video',
+    description: 'A video full screen, looping (made by a video override; not an authored slide).',
   },
 } as const;
 

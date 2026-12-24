@@ -60,7 +60,7 @@ describe('foyer-agent.sh --sync-media', () => {
     const store = path.join(varDir, 'media');
     mkdirSync(store);
     writeFileSync(path.join(store, `${'e'.repeat(64)}.jpg`), 'old');
-    const old = new Date(Date.now() - 9 * 86400_000);
+    const old = new Date(Date.now() - 40 * 86400_000);
     utimesSync(path.join(store, `${'e'.repeat(64)}.jpg`), old, old);
     writeFileSync(path.join(store, `${'f'.repeat(64)}.jpg`), 'new');
     srv = spawn('python3', ['-m', 'http.server', String(PORT), '--bind', '127.0.0.1', '--directory', site], { stdio: 'ignore' });
@@ -82,7 +82,7 @@ describe('foyer-agent.sh --sync-media', () => {
     expect(existsSync(path.join(store, `${'f'.repeat(64)}.jpg`))).toBe(true);
     expect(existsSync('/tmp/pwn.part')).toBe(false);
     const state = JSON.parse(readFileSync(path.join(store, 'state.json'), 'utf8'));
-    expect(state).toMatchObject({ version: VERSION, mediaTotal: 2, mediaReady: 1, mediaMissing: ['/media/bad.jpg'], dynamic: true, cachedVersion: null, mediaDownloading: null });
+    expect(state).toMatchObject({ version: VERSION, mediaTotal: 2, mediaReady: 1, mediaMissing: ['/media/bad.jpg (bad hash)'], dynamic: true, cachedVersion: null, mediaDownloading: null });
     expect(typeof state.mediaFreeMb).toBe('number');
   });
 });

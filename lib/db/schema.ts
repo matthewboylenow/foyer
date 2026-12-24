@@ -26,6 +26,7 @@ export const slideTemplateEnum = pgEnum('slide_template', [
   'app_promo',
   'poster',
   'external_url',
+  'video_loop',
 ]);
 
 export const scheduleTypeEnum = pgEnum('schedule_type', [
@@ -183,6 +184,8 @@ export const media = pgTable('media', {
   width: integer('width'),
   height: integer('height'),
   bytes: integer('bytes'),
+  /** Video length in seconds, read by the uploader (null for images and older rows). */
+  durationSec: real('duration_sec'),
   /** Content hash (hex). Lets a Raspberry Pi store the file by hash and
    *  verify it; filled at registration or by the hourly backfill. */
   sha256: text('sha256'),
@@ -269,11 +272,14 @@ export const overrides = pgTable('overrides', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => [index('overrides_tenant_idx').on(t.tenantId)]);
 
-export type OverrideKind = 'slides' | 'collection' | 'url';
+export type OverrideKind = 'slides' | 'collection' | 'url' | 'video';
 export type OverrideContent =
   | { kind: 'slides'; slideIds: string[]; /** Created by the emergency form; its slides are retired with it. */ emergency?: boolean }
   | { kind: 'collection'; collectionId: string }
-  | { kind: 'url'; url: string; refreshMin?: number };
+  | { kind: 'url'; url: string; refreshMin?: number }
+  /** One video, full screen, looping, from the media library (a hashed
+   *  file the Pis keep on disk). `muted` false plays its audio. */
+  | { kind: 'video'; mediaId: string; muted: boolean; fit: 'cover' | 'contain' };
 export type OverrideRecurrence = {
   /** 0 = Sunday … 6 = Saturday, in the tenant's time zone. */
   days: number[];
@@ -650,7 +656,18 @@ export type SlideContent =
   | WeeklyAssociationContent
   | SanctuaryCandleContent
   | AppPromoContent
-  | PosterContent;
+  | PosterContent
+  | VideoLoopContent;
+
+/** A synthetic slide the builder makes for a video override: nothing is
+ *  drawn over the background video, which loops full screen. */
+export interface VideoLoopContent {
+  templateType: 'video_loop';
+  bgVideoMediaId: string;
+  bgVideoFit: 'cover' | 'contain';
+  /** Play the video's audio (the kiosk allows autoplay with sound). */
+  audio: boolean;
+}
 
 /** Vitals the Raspberry Pi agent reports on every check-in. Every field is
  *  optional — older agents or non-Pi hardware may send a subset. */
@@ -696,6 +713,9 @@ export type AgentInfo = {
   mediaTotal?: number;
   mediaMissing?: string[];
   mediaDownloading?: string;
+  /** Bytes of the file being downloaded now, and its full size (progress). */
+  mediaDownloadingBytes?: number;
+  mediaDownloadingTotal?: number;
   mediaFreeMb?: number;
   /** When the screenshot watchdog last restarted Chromium (ISO). */
   lastStuckRecoveryAt?: string;

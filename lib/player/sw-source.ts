@@ -139,6 +139,27 @@ function parseRange(header, size) {
 // A <video> asks for byte ranges. Online, pass through (the CDN answers
 // 206). Offline, slice the cached full body ourselves (a Blob slice is
 // lazy: no copy of a large file in memory).
+// A full-screen feature video is not for the browser cache (it would be
+// stored twice on a Pi, and may not fit at all elsewhere); it plays from
+// the Pi's store or streams.
+const MAX_CACHE_BYTES = 150 * 1024 * 1024;
+function cacheable(res) {
+  const len = Number(res.headers.get('Content-Length') || 0);
+  return res.ok && res.status === 200 && !(len > MAX_CACHE_BYTES);
+}
+// A screen with no local store (a browser, a TV) may keep a large file in
+// the cache so a looping video is not streamed again every loop, if the
+// browser has the room.
+async function roomFor(bytes) {
+  try {
+    if (!navigator.storage || !navigator.storage.estimate) return false;
+    const { quota, usage } = await navigator.storage.estimate();
+    return (quota || 0) - (usage || 0) > bytes * 1.2;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function mediaResponse(request) {
   const url = new URL(request.url);
   const range = request.headers.get('range');
@@ -148,30 +169,72 @@ async function mediaResponse(request) {
     const hit = await cache.match(key, { ignoreVary: true });
     if (hit) return hit;
     const res = await fetch(request);
-    if (res.ok && res.status === 200) cache.put(key, res.clone()).catch(() => {});
+    if (cacheable(res)) cache.put(key, res.clone()).catch(() => {});
     return res;
   }
-  try {
-    // Headers must arrive within the timeout; a server that accepts the
-    // connection but never answers (a router up before the uplink) counts
-    // as away.
-    return await withTimeout(fetch(request), NETWORK_TIMEOUT_MS);
-  } catch (e) {
-    const hit = await cache.match(key, { ignoreVary: true });
-    if (!hit) throw e;
-    const blob = await hit.blob();
-    const r = parseRange(range, blob.size);
-    if (!r || r.start >= blob.size || r.start > r.end) {
-      return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + blob.size } });
+  // Media URLs are immutable: a full copy in the cache answers ranges
+  // directly (offline, and without streaming a large file again per loop).
+  let hit = await cache.match(key, { ignoreVary: true });
+  if (!hit) {
+    try {
+      // Headers must arrive within the timeout; a server that accepts the
+      // connection but never answers (a router up before the uplink) counts
+      // as away.
+      return await withTimeout(fetch(request), NETWORK_TIMEOUT_MS);
+    } catch (e) {
+      hit = await cache.match(key, { ignoreVary: true });
+      if (!hit) throw e;
     }
-    const h = new Headers();
-    h.set('Content-Type', hit.headers.get('Content-Type') || blob.type || 'application/octet-stream');
-    h.set('Content-Range', 'bytes ' + r.start + '-' + r.end + '/' + blob.size);
-    h.set('Content-Length', String(r.end - r.start + 1));
-    h.set('Accept-Ranges', 'bytes');
+  }
+  return rangeFromCached(hit, range);
+}
+
+// Bytes of a cached 200 response to serve a Range request. Small spans are
+// sliced from a Blob; anything else is streamed (a span from byte 0 is the
+// body itself; a later start skips bytes as they flow), so a gigabyte-scale
+// cached video is never materialised whole for every request a <video>
+// makes.
+const SLICE_MAX = 32 * 1024 * 1024;
+async function rangeFromCached(hit, range) {
+  let size = Number(hit.headers.get('Content-Length') || 0);
+  let blob = null;
+  if (!(size > 0)) {
+    blob = await hit.blob();
+    size = blob.size;
+  }
+  const r = parseRange(range, size);
+  if (!r || r.start >= size || r.start > r.end) {
+    return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + size } });
+  }
+  const h = new Headers();
+  h.set('Content-Type', hit.headers.get('Content-Type') || (blob && blob.type) || 'application/octet-stream');
+  h.set('Content-Range', 'bytes ' + r.start + '-' + r.end + '/' + size);
+  h.set('Content-Length', String(r.end - r.start + 1));
+  h.set('Accept-Ranges', 'bytes');
+  const span = r.end - r.start + 1;
+  if (blob || span <= SLICE_MAX || !hit.body) {
+    if (!blob) blob = await hit.blob();
     return new Response(blob.slice(r.start, r.end + 1), { status: 206, headers: h });
   }
+  return new Response(hit.body.pipeThrough(byteWindow(r.start, r.end)), { status: 206, headers: h });
 }
+
+// Pass bytes [start, end] of a stream through, dropping the rest.
+function byteWindow(start, end) {
+  let pos = 0;
+  return new TransformStream({
+    transform(chunk, controller) {
+      const from = pos;
+      pos += chunk.byteLength;
+      if (pos <= start || from > end) return;
+      const a = Math.max(0, start - from);
+      const b = Math.min(chunk.byteLength, end + 1 - from);
+      controller.enqueue(a === 0 && b === chunk.byteLength ? chunk : chunk.subarray(a, b));
+      if (pos > end) controller.terminate();
+    },
+  });
+}
+
 
 async function shellResponse(request) {
   const cache = await caches.open(SHELL);
@@ -235,7 +298,7 @@ async function fetchFull(u) {
   }
 }
 
-async function precache(urls) {
+async function precache(urls, large) {
   const cache = await caches.open(MEDIA);
   const failed = [];
   const queue = [...urls];
@@ -247,6 +310,13 @@ async function precache(urls) {
         const key = new Request(u, { method: 'GET' });
         if (await cache.match(key, { ignoreVary: true })) continue;
         const res = await fetchFull(u);
+        if (!cacheable(res)) {
+          const len = Number(res.headers.get('Content-Length') || 0);
+          if (!(large && res.ok && res.status === 200 && (await roomFor(len)))) {
+            if (res.body) res.body.cancel().catch(() => {});
+            continue; // too large for this device: it streams, nothing to wait for
+          }
+        }
         await cache.put(key, res);
       } catch (e) {
         failed.push(u);
@@ -261,7 +331,7 @@ self.addEventListener('message', (event) => {
   const data = event.data || {};
   const reply = (msg) => { if (event.source) event.source.postMessage(msg); };
   if (data.type === 'precache' && Array.isArray(data.urls)) {
-    event.waitUntil(precache(data.urls).then((failed) => reply({ type: 'precached', id: data.id, failed })));
+    event.waitUntil(precache(data.urls, data.large === true).then((failed) => reply({ type: 'precached', id: data.id, failed })));
   } else if (data.type === 'cache-shell' && typeof data.url === 'string') {
     event.waitUntil((async () => {
       let ok = false;
