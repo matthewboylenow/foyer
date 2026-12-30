@@ -121,13 +121,16 @@ RESULTS="$WORK/results.txt"
 
 cpu_ticks() { awk '/^cpu /{print $2+$3+$4+$6+$7+$8, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat; }
 
+# Older mpv versions lack this profile and exit when it is named.
+FAST=(); mpv --no-config --profile=help 2>/dev/null | grep -qE "^\s+fast\b" && FAST=(--profile=fast)
+
 # play LABEL CLIP_FILE TEXT_FILE W H -- command prefix and mpv options
 play() {
   local label="$1" clip="$2" text="$3" w="$4" h="$5"; shift 6
   local out="$WORK/out.json" log="$WORK/log-${label// /-}.txt"; rm -f "$out"; touch "$out"; chmod 0666 "$out"
   local b0 t0 b1 t1; read -r b0 t0 < <(cpu_ticks)
   timeout $((SECONDS_EACH + 60)) "$@" --no-config --fullscreen --loop-file=inf --no-audio --no-osc --osd-level=0 --cursor-autohide=always \
-    --profile=fast --video-sync=display-resample --script="$WORK/probe.lua" \
+    "${FAST[@]}" --video-sync=display-resample --script="$WORK/probe.lua" \
     --script-opts="probe-overlay=$text,probe-w=$w,probe-h=$h,probe-seconds=$SECONDS_EACH,probe-out=$out" \
     --msg-level=all=v "$clip" > "$log" 2>&1 < /dev/null
   read -r b1 t1 < <(cpu_ticks)

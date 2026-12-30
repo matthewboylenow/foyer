@@ -120,6 +120,19 @@ the player turns the store off (`localMediaFailed`) and re-maps the
 playlist to the CDN in place rather than skipping the slide; the store is
 tried again at the next playlist change or reload.
 
+## The video player on a Pi
+
+`public/pi/foyer-player.py` (127.0.0.1:8788) plays a video override in mpv,
+in a window above Chromium. Off unless `FOYER_PLAYER=1` in `local.env`; the
+kiosk launcher starts it. The page stays in charge
+(`lib/player/native-video.ts`): it asks for a stored file by hash, renews
+every 5 s, and says stop. Every failure must end with mpv gone and the
+page's own `<video>` playing; never add a path that can leave mpv covering
+the page. It answers only Foyer's origin, because a web page slide can reach
+loopback too. A restarted Chromium opens above mpv, so a new page session
+makes the player close and reopen its window. Only slides with nothing drawn
+over the video (`video_loop`) may use it.
+
 ## What the player must survive
 
 - Database down: `TenantTheme` falls back to brand defaults; the player

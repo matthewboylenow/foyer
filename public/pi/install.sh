@@ -114,6 +114,8 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 # Chromium is "chromium" on Trixie and "chromium-browser" on Bookworm.
 apt-get install -y -qq --no-install-recommends curl jq wlr-randr grim iw cec-utils >/dev/null || true
+# The video player (foyer-player.py) uses mpv; off unless FOYER_PLAYER=1.
+apt-get install -y -qq --no-install-recommends mpv >/dev/null 2>&1 || true
 apt-get install -y -qq --no-install-recommends chromium >/dev/null 2>&1 \
   || apt-get install -y -qq --no-install-recommends chromium-browser >/dev/null
 # X11 fallbacks (harmless if the session is Wayland).
@@ -313,6 +315,29 @@ wait_for_foyer() {
   done
 }
 
+# Full-screen video in mpv, above Chromium (foyer-player.py). Off unless
+# FOYER_PLAYER=1 in local.env; restarting Chromium ("reload" on the
+# dashboard) picks up a change. While it covers Chromium, the page must keep
+# its timers, or it could not say when the video ends.
+PLAYER_LOOP=""
+PLAYER_FLAGS=""
+video_player() {
+  PLAYER_FLAGS=""
+  if [[ "${FOYER_PLAYER:-0}" == "1" && -n "${WAYLAND_DISPLAY:-}" && -x /usr/local/bin/foyer-player.py ]] && command -v mpv >/dev/null; then
+    if [[ -z "$PLAYER_LOOP" ]] || ! kill -0 "$PLAYER_LOOP" 2>/dev/null; then
+      # The parent id lets it leave with this launcher, taking mpv with it.
+      ( export FOYER_URL FOYER_PLAYER_PARENT=$$ ${FOYER_PLAYER_HWDEC:+FOYER_PLAYER_HWDEC}
+        while kill -0 $$ 2>/dev/null; do /usr/local/bin/foyer-player.py; sleep 2; done ) >>/tmp/foyer-player.log 2>&1 &
+      PLAYER_LOOP=$!
+    fi
+    PLAYER_FLAGS="--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
+  elif [[ -n "$PLAYER_LOOP" ]]; then
+    kill "$PLAYER_LOOP" 2>/dev/null
+    pkill -u "$(id -u)" -f /usr/local/bin/foyer-player.py 2>/dev/null
+    PLAYER_LOOP=""
+  fi
+}
+
 while true; do
   wait_for_foyer
   # local.env may have changed since the last start (the agent's frame
@@ -320,9 +345,10 @@ while true; do
   [[ -f /etc/foyer/local.env ]] && source /etc/foyer/local.env
   OZONE_MODE="${FOYER_OZONE_WAYLAND:-auto}"
   extra="$(ozone_flags)"
+  video_player
   started=$(date +%s)
   # shellcheck disable=SC2086
-  "$FOYER_CHROMIUM" "${FLAGS[@]}" $extra >>"$LOG" 2>&1
+  "$FOYER_CHROMIUM" "${FLAGS[@]}" $extra $PLAYER_FLAGS >>"$LOG" 2>&1
   code=$?
   ran=$(( $(date +%s) - started ))
   if [[ -n "$extra" && "$OZONE_MODE" == "auto" && $ran -lt 20 ]]; then
@@ -486,6 +512,14 @@ if [[ -x /usr/local/bin/foyer-media-server.py ]]; then
   systemctl daemon-reload
   systemctl enable --now foyer-media.service >/dev/null 2>&1 || true
   systemctl restart foyer-media.service >/dev/null 2>&1 || true
+fi
+
+# Optional video player (off until FOYER_PLAYER=1; the kiosk launcher runs
+# it). An update brings it from the signed release, never from here.
+if [[ $AGENT_ONLY -eq 0 ]]; then
+  if curl -fsSL "$FOYER_URL/pi/foyer-player.py" -o /usr/local/bin/.foyer-player.py.new; then
+    chmod 0755 /usr/local/bin/.foyer-player.py.new && mv -f /usr/local/bin/.foyer-player.py.new /usr/local/bin/foyer-player.py
+  fi
 fi
 
 # Optional HDMI-CEC (off until enabled on the dashboard): its own timer,

@@ -28,7 +28,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.4.3"
+AGENT_VERSION="2.5.0"
 
 # Overridable for the test harness (lib/pi/__tests__/agent-sync.test.ts).
 ETC="${FOYER_ETC:-/etc/foyer}"
@@ -512,6 +512,9 @@ do_update() {
   fi
   if [[ -s "$tmp/foyer-media-server.py" ]]; then
     stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" && cp "$tmp/foyer-media-server.py" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-media-server.py || log "media server install failed"
+  fi
+  if [[ -s "$tmp/foyer-player.py" ]]; then
+    stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" && cp "$tmp/foyer-player.py" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-player.py || log "video player install failed"
   fi
   stage="$(mktemp -p /usr/local/bin .foyer-stage.XXXXXX)" || { finish failed "agent installed, installer staging failed"; rm -rf "$tmp"; return; }
   if ! { cp "$tmp/install.sh" "$stage" && chmod 0755 "$stage" && mv -f "$stage" /usr/local/bin/foyer-install.sh; }; then
