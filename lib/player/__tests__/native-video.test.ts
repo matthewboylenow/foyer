@@ -22,6 +22,7 @@ describe('NativeVideoController', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    sessionStorage.clear();
     calls = [];
     states = [];
     failures = [];
@@ -64,6 +65,25 @@ describe('NativeVideoController', () => {
     await settle();
     expect(calls).toEqual(['/play a', '/stop']);
     expect(states).toEqual(['a asking']);
+  });
+
+  it('a reloaded page closes a video it no longer wants, and keeps one it does', async () => {
+    const reload = () => (c = new NativeVideoController((u, s) => states.push(`${u.at(-5)} ${s}`), (_u, r) => failures.push(r)));
+    c.want(null); // nothing was ever on: nothing to say
+    await settle();
+    expect(calls).toEqual([]);
+    c.want(video('a'));
+    await settle();
+    reload().want(video('a'));
+    await settle();
+    expect(calls).toEqual(['/play a', '/play a']);
+    reload().want(null);
+    await settle();
+    expect(calls.at(-1)).toBe('/stop');
+    const n = calls.filter((x) => x === '/stop').length;
+    reload().want(null);
+    await settle();
+    expect(calls.filter((x) => x === '/stop')).toHaveLength(n);
   });
 
   it('a restarted player is asked again before the browser takes over', async () => {

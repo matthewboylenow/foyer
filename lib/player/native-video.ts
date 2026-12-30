@@ -77,14 +77,34 @@ function sessionId(): string {
   }
 }
 
+/** Set while the player may have a video up, so that a reloaded page knows
+ *  about one its predecessor started and can close it. */
+const SHOWN_KEY = 'foyer:nativeShown';
+function rememberShown(shown: boolean): void {
+  try {
+    if (shown) sessionStorage.setItem(SHOWN_KEY, '1');
+    else sessionStorage.removeItem(SHOWN_KEY);
+  } catch {
+    /* the player closes the video itself when nobody renews it */
+  }
+}
+function inheritedShown(): boolean {
+  try {
+    return sessionStorage.getItem(SHOWN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Keeps the player on whatever `want` was last called with. Requests go one
  * at a time, so a stop can never overtake the play it follows; a video
  * replaced by another goes straight over, without the page showing between.
  */
 export class NativeVideoController {
-  private wanted: NativeVideo | null = null;
-  private shown = false;
+  /** undefined until the page has said what it wants. */
+  private wanted: NativeVideo | null | undefined;
+  private shown = inheritedShown();
   private renewing = false;
   /** Failures already told, so a player that stays broken is reported once. */
   private reported = false;
@@ -117,9 +137,11 @@ export class NativeVideoController {
     if (!video) {
       if (this.shown) await call('/stop', { session: this.session }, SHORT_TIMEOUT_MS);
       this.shown = false;
+      rememberShown(false);
       return;
     }
     this.shown = true; // even a play that times out may still come up
+    rememberShown(true);
     const r = await call('/play', { session: this.session, sha: shaOf(video.url), fit: video.fit, audio: video.audio }, PLAY_TIMEOUT_MS);
     if (video !== this.wanted) return; // what replaced it is next in the chain
     if (r?.playing) {

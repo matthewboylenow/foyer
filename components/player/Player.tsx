@@ -252,9 +252,13 @@ function useNativeVideo(pool: PlayerSlide[], index: number, displayId: string) {
   const content = slide?.content as { bgVideoFit?: 'cover' | 'contain'; audio?: boolean } | null | undefined;
   const fit = content?.bgVideoFit ?? 'cover';
   const audio = content?.audio === true;
+  // Not before this page knows what it shows: a reloaded page must neither
+  // interrupt the video it is about to ask for nor leave an old one up.
+  const known = slide !== undefined && (available || !isNativeSlide(slide));
   useEffect(() => {
+    if (!known) return;
     controller.current?.want(url ? { url, fit, audio } : null);
-  }, [url, fit, audio, displayId]);
+  }, [known, url, fit, audio, displayId]);
 
   const failed = url !== null && state?.url === url && state.state === 'browser';
   return { available, covering: url !== null && !failed, browserUrl: failed ? url : null };
