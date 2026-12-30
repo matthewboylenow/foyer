@@ -28,7 +28,7 @@
 # wlr-randr (rotation/resolution), iw (Wi-Fi), tailscale, openssl 3 (updates).
 
 set -u
-AGENT_VERSION="2.4.1"
+AGENT_VERSION="2.4.2"
 
 # Overridable for the test harness (lib/pi/__tests__/agent-sync.test.ts).
 ETC="${FOYER_ETC:-/etc/foyer}"
@@ -40,6 +40,17 @@ mkdir -p "$VAR"
 [[ -f "$ETC/foyer.env" ]] && source "$ETC/foyer.env"
 # shellcheck disable=SC1091
 [[ -f "$ETC/local.env" ]] && source "$ETC/local.env"
+
+# Helpers used throughout. Bash defines a function only when it reaches the
+# definition, so these stay above everything that calls them.
+log() { echo "$(date -Is) $*"; }
+set_local() {
+  # set_local KEY VALUE — upsert into local.env (settings that survive updates).
+  touch "$ETC/local.env"
+  # Unchanged value: no write (the SD card is not rewritten every minute).
+  grep -qxF "$1=$2" "$ETC/local.env" && return 0
+  if grep -q "^$1=" "$ETC/local.env"; then sed -i "s|^$1=.*|$1=$2|" "$ETC/local.env"; else echo "$1=$2" >> "$ETC/local.env"; fi
+}
 
 # ── Media store (v2.2) ───────────────────────────────────────────────────────
 # Every file the display's current playlist needs is kept on disk, named by
@@ -222,7 +233,6 @@ frame_watchdog() {
 FOYER_USER="${FOYER_USER:-pi}"
 FOYER_ROTATE="${FOYER_ROTATE:-0}"
 
-log() { echo "$(date -Is) $*"; }
 now_ms() { date +%s%3N; }
 
 # The token never goes on a command line (argv is readable by every local
@@ -440,14 +450,6 @@ apply_rotation() {
     local out; out="$(sudo -u "$FOYER_USER" env XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_sock" wlr-randr 2>/dev/null | awk '/^[A-Za-z]/{print $1; exit}')"
     [[ -n "$out" ]] && sudo -u "$FOYER_USER" env XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_sock" wlr-randr --output "$out" --transform "$deg" >/dev/null 2>&1
   fi
-}
-
-set_local() {
-  # set_local KEY VALUE — upsert into local.env (settings that survive updates).
-  touch "$ETC/local.env"
-  # Unchanged value: no write (the SD card is not rewritten every minute).
-  grep -qxF "$1=$2" "$ETC/local.env" && return 0
-  if grep -q "^$1=" "$ETC/local.env"; then sed -i "s|^$1=.*|$1=$2|" "$ETC/local.env"; else echo "$1=$2" >> "$ETC/local.env"; fi
 }
 
 do_enroll() {
