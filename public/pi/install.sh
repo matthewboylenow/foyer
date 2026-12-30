@@ -219,6 +219,23 @@ if [[ -r /etc/foyer/player.key ]]; then
 fi
 LOG=/tmp/foyer-kiosk.log
 
+# A 4K TV asks a Pi 4 for 4K at 30 Hz, which shows every other frame of a 60 fps
+# video and gives Chromium four times the pixels to draw. Run it at 1080p 60 Hz
+# and let the TV scale up. Only a mode the TV lists is ever set; anything else
+# stays as it is. FOYER_OUTPUT_MODE=native in local.env keeps the TV's own mode.
+# The rotation is applied first, by itself, so it holds even if this fails.
+set_mode() { # set_mode OUTPUT DEGREES
+  [[ "${FOYER_OUTPUT_MODE:-1080p60}" == "native" ]] && return 0
+  local hz
+  # The refresh rate exactly as listed (60 or 59.94), or wlr-randr refuses it.
+  # Nothing is printed when a 1080p mode near 60 Hz is already in use.
+  hz="$(wlr-randr 2>/dev/null | awk -v out="$1" '
+    /^[^ \t]/ { mine = ($1 == out); next }
+    mine && $1 == "1920x1080" && $3 >= 59 && $3 <= 60.5 { if (/current/) set = 1; if ($3 + 0 > best + 0) best = $3 }
+    END { if (!set && best) print best }')"
+  [[ -n "$hz" ]] && wlr-randr --output "$1" --mode "1920x1080@${hz}Hz" --transform "$2" >>"$LOG" 2>&1 || true
+}
+
 rotate() {
   local deg="${FOYER_ROTATE:-0}"
   if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wlr-randr >/dev/null; then
@@ -226,6 +243,7 @@ rotate() {
     local out
     out="$(wlr-randr 2>/dev/null | awk '/^[A-Za-z]/{print $1; exit}')"
     [[ -n "$out" ]] && wlr-randr --output "$out" --transform "$deg" >>"$LOG" 2>&1 || true
+    [[ -n "$out" ]] && set_mode "$out" "$deg"
   elif [[ -n "${DISPLAY:-}" ]] && command -v xrandr >/dev/null; then
     local out xdeg
     out="$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}')"

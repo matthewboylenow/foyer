@@ -111,4 +111,38 @@ describe('foyer-kiosk.sh', () => {
       for (const r of runs.slice(0, 3)) expect(r.includes('--ozone-platform=wayland')).toBe(expectFlag);
     }
   }, 20_000);
+
+  /** Runs only the launcher's rotate() against a fake wlr-randr that prints `modes` for HDMI-A-2. */
+  function randrCalls(modes: string[], env = '', failMode = false): string[] {
+    const dir = mkdtempSync(path.join(tmpdir(), 'foyer-kiosk-'));
+    const bin = path.join(dir, 'bin');
+    mkdirSync(bin);
+    const log = path.join(dir, 'randr.log');
+    writeFileSync(log, '');
+    writeFileSync(path.join(dir, 'modes'), `HDMI-A-2 "Hisense HISENSE (HDMI-A-2)"\n  Enabled: yes\n  Modes:\n${modes.map((m) => `    ${m}\n`).join('')}  Position: 0,0\n`);
+    writeFileSync(path.join(bin, 'wlr-randr'), `#!/usr/bin/env bash\nif [[ $# -eq 0 ]]; then cat "${dir}/modes"; exit 0; fi\necho "$*" >> "${log}"\n${failMode ? '[[ "$*" == *--mode* ]] && exit 1\n' : ''}exit 0\n`);
+    chmodSync(path.join(bin, 'wlr-randr'), 0o755);
+    writeFileSync(path.join(dir, 'foyer.env'), `FOYER_URL=http://127.0.0.1:9\nFOYER_DISPLAY_ID=x\nFOYER_ROTATE=270\n${env}`);
+    const source = launcherSource();
+    const script = `${source.slice(0, source.indexOf('\nsleep 3\nrotate')).replaceAll('/etc/foyer', dir).replace('LOG=/tmp/foyer-kiosk.log', `LOG=${path.join(dir, 'kiosk.log')}`)}\nrotate\n`;
+    const run = spawnSync('bash', ['-c', script], { env: { ...process.env, WAYLAND_DISPLAY: 'wayland-0', PATH: `${bin}:${process.env.PATH ?? ''}` }, encoding: 'utf8' });
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+    return readFileSync(log, 'utf8').trim().split('\n');
+  }
+  const ROTATE = '--output HDMI-A-2 --transform 270';
+
+  it('a 4K TV on the second port is rotated, then run at 1080p 60 Hz', () => {
+    const tv = ['3840x2160 px, 30.000000 Hz (preferred, current)', '1920x1080 px, 59.939999 Hz', '1920x1080 px, 60.000000 Hz', '1920x1080 px, 60.000000 Hz', '1920x1080 px, 30.000000 Hz'];
+    expect(randrCalls(tv)).toEqual([ROTATE, '--output HDMI-A-2 --mode 1920x1080@60.000000Hz --transform 270']);
+    // A TV that refuses the mode is still rotated and the launcher carries on.
+    expect(randrCalls(tv, '', true)[0]).toBe(ROTATE);
+    expect(randrCalls(tv, 'FOYER_OUTPUT_MODE=native\n')).toEqual([ROTATE]);
+  });
+
+  it('uses the refresh rate the TV lists, and leaves the mode alone when there is nothing to gain', () => {
+    expect(randrCalls(['3840x2160 px, 30.000000 Hz (preferred, current)', '1920x1080 px, 59.939999 Hz'])).toEqual([ROTATE, '--output HDMI-A-2 --mode 1920x1080@59.939999Hz --transform 270']);
+    expect(randrCalls(['1920x1080 px, 60.000000 Hz (preferred, current)', '1920x1080 px, 59.939999 Hz'])).toEqual([ROTATE]);
+    expect(randrCalls(['1360x768 px, 60.000000 Hz (preferred, current)', '1920x1080 px, 30.000000 Hz'])).toEqual([ROTATE]);
+  });
 });

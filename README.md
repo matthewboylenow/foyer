@@ -387,7 +387,10 @@ the browser cache when it has room; the admin page says so. Smooth 1080p
 video on a Raspberry Pi needs Chromium's hardware decoder, which Raspberry
 Pi OS provides on the native Wayland path: the kiosk launcher tries that
 first and falls back to XWayland if Chromium will not start on it (set
-`FOYER_OZONE_WAYLAND=0` or `=1` in `/etc/foyer/local.env` to force one).
+`FOYER_OZONE_WAYLAND=0` or `=1` in `/etc/foyer/local.env` to force one). It also runs the TV at
+1080p 60 Hz when the TV offers that and is in another mode (a Pi 4 drives most
+4K TVs at only 30 Hz); `FOYER_OUTPUT_MODE=native` in the same file keeps the
+TV's own mode.
 If the native path ever shows a frozen picture, the agent's frame
 watchdog forces XWayland on that device after two stuck recoveries in a
 row. A launcher change takes effect on the next reboot. Manual escape
