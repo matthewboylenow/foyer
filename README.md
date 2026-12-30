@@ -391,10 +391,19 @@ first and falls back to XWayland if Chromium will not start on it (set
 1080p 60 Hz when the TV offers that and is in another mode (a Pi 4 drives most
 4K TVs at only 30 Hz); `FOYER_OUTPUT_MODE=native` in the same file keeps the
 TV's own mode.
+
 If the native path ever shows a frozen picture, the agent's frame
 watchdog forces XWayland on that device after two stuck recoveries in a
 row. A launcher change takes effect on the next reboot. Manual escape
 hatch over SSH: `echo FOYER_OZONE_WAYLAND=0 | sudo tee -a /etc/foyer/local.env && sudo reboot`.
+
+**Video player (off by default).** With `FOYER_PLAYER=1` in
+`/etc/foyer/local.env`, a full-screen video override is played by mpv above
+Chromium (`foyer-player.py`), and Chromium takes over if that fails. Restart
+Chromium ("reload" on the dashboard) after changing it. It needs the `mpv`
+package, which a full install adds and an agent update does not
+(`sudo apt install mpv`). See what it is doing with
+`curl 127.0.0.1:8788/status` and `/tmp/foyer-player.log`.
 
 **Device management.** Each Raspberry Pi's line on the Displays page has
 Maintenance (alerts for that screen are off while you work on it; a wrench

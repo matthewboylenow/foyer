@@ -145,4 +145,46 @@ describe('foyer-kiosk.sh', () => {
     expect(randrCalls(['1920x1080 px, 60.000000 Hz (preferred, current)', '1920x1080 px, 59.939999 Hz'])).toEqual([ROTATE]);
     expect(randrCalls(['1360x768 px, 60.000000 Hz (preferred, current)', '1920x1080 px, 30.000000 Hz'])).toEqual([ROTATE]);
   });
+
+  /** The launcher with a fake player, for two starts of a Chromium that first turns `then` on in local.env. */
+  function playerRun(first: string, then: string) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'foyer-kiosk-'));
+    const bin = fakeCurl(dir);
+    const log = path.join(dir, 'log');
+    const player = path.join(dir, 'foyer-player.py');
+    const exec = (f: string, body: string) => {
+      writeFileSync(f, `#!/usr/bin/env bash\n${body}\n`);
+      chmodSync(f, 0o755);
+    };
+    exec(path.join(bin, 'mpv'), 'exit 0');
+    exec(path.join(bin, 'wlr-randr'), 'exit 0');
+    exec(player, `echo "PLAYER $FOYER_URL" >> "${log}"; exec sleep 30`);
+    exec(path.join(dir, 'chromium'), `echo "ARGS $*" >> "${log}"; sleep 0.5; echo ${then} > "${dir}/local.env"; exit 1`);
+    writeFileSync(path.join(dir, 'foyer.env'), `FOYER_URL=http://127.0.0.1:9\nFOYER_DISPLAY_ID=x\nFOYER_CHROMIUM=${dir}/chromium\n`);
+    writeFileSync(path.join(dir, 'local.env'), `${first}\n`);
+    const file = path.join(dir, 'k.sh');
+    writeFileSync(file, launcherSource().replaceAll('/tmp/foyer-', `${dir}/`).replaceAll('/etc/foyer', dir).replaceAll('/usr/local/bin/foyer-player.py', player)
+      .replace('sleep 3\nrotate', 'rotate').replace(/sleep 2\ndone/, 'sleep 0.05\ndone'));
+    spawnSync('timeout', ['2', 'bash', file], { env: { ...process.env, HOME: dir, WAYLAND_DISPLAY: 'wayland-0', PATH: `${bin}:${process.env.PATH ?? ''}` }, stdio: 'ignore' });
+    const running = spawnSync('pgrep', ['-f', player], { encoding: 'utf8' }).stdout.trim();
+    spawnSync('pkill', ['-f', player]);
+    return { lines: readFileSync(log, 'utf8').trim().split('\n'), running };
+  }
+  const TIMERS = '--disable-background-timer-throttling';
+
+  it('the video player is off by default; switched on, it starts once with the next Chromium', () => {
+    const off = playerRun('FOYER_ROTATE=0', 'FOYER_ROTATE=0');
+    expect(off.lines.join('\n')).not.toMatch(/PLAYER|disable-background/);
+    const on = playerRun('FOYER_ROTATE=0', 'FOYER_PLAYER=1');
+    expect(on.lines[0]).not.toContain(TIMERS);
+    expect(on.lines.filter((l) => l.startsWith('ARGS')).at(-1)).toContain(TIMERS);
+    expect(on.lines.filter((l) => l.startsWith('PLAYER'))).toEqual(['PLAYER http://127.0.0.1:9']);
+  }, 20_000);
+
+  it('switched off, the running video player is stopped at the next Chromium start', () => {
+    const r = playerRun('FOYER_PLAYER=1', 'FOYER_PLAYER=0');
+    expect(r.lines).toContain('PLAYER http://127.0.0.1:9');
+    expect(r.lines.at(-1)).not.toContain(TIMERS);
+    expect(r.running).toBe('');
+  }, 20_000);
 });

@@ -11,6 +11,7 @@ import type { ManifestTheme as Theme } from '@/lib/manifest/build';
 import { precacheMedia } from '@/lib/player/sw-client';
 import { mediaUrlsOf } from '@/lib/player/media';
 import { localMediaMap, remapResolved, isLocalMediaUrl, isLocalMediaRequest, localMediaFailed, localStorePresent, type ManifestMediaEntry } from '@/lib/player/local-media';
+import { NativeVideoController, nativePlayerAvailable, shaOf, RETRY_MS as NATIVE_RETRY_MS, type NativeState } from '@/lib/player/native-video';
 import { planReadiness, holdFor, msUntilOverrideEnd, usableDefault } from '@/lib/player/readiness';
 import { buildShuffledPool, slidesHaveChanged } from './shuffle';
 import { templates } from '@/components/templates';
@@ -200,6 +201,64 @@ const FALLBACK_SLIDE: PlayerSlide = {
   createdBy: null,
   updatedBy: null,
 };
+
+/** Nothing is drawn over a video override, and the Pi holds its file. */
+function isNativeSlide(s: PlayerSlide | undefined): boolean {
+  return s?.templateType === 'video_loop' && shaOf(s.resolvedMedia?.bgVideoUrl ?? '') !== null;
+}
+
+/**
+ * Hands a full-screen video to the Pi's own player when there is one
+ * (lib/player/native-video.ts). `covering`: that player has the screen, or
+ * is about to. `browserUrl`: it could not, so the page plays this one.
+ */
+function useNativeVideo(pool: PlayerSlide[], index: number, displayId: string) {
+  const [available, setAvailable] = useState(false);
+  const [state, setState] = useState<{ url: string; state: NativeState } | null>(null);
+  const controller = useRef<NativeVideoController | null>(null);
+
+  // Asked only where it could matter, and again now and then: the player may
+  // start after the page. Once it has answered, a later failure is the
+  // controller's to handle.
+  const eligible = pool.some(isNativeSlide);
+  useEffect(() => {
+    if (!eligible || available) return;
+    let live = true;
+    const ask = async () => {
+      if ((await nativePlayerAvailable()) && live) setAvailable(true);
+    };
+    void ask();
+    const t = setInterval(ask, NATIVE_RETRY_MS);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
+  }, [eligible, available]);
+
+  useEffect(() => {
+    const c = new NativeVideoController(
+      (url, s) => setState({ url, state: s }),
+      (url, reason) => reportError({ source: 'player', message: `Video player failed (${reason}); playing the video in the browser`, displayId, context: { url } }),
+    );
+    controller.current = c;
+    return () => {
+      controller.current = null;
+      c.dispose();
+    };
+  }, [displayId]);
+
+  const slide = pool[index];
+  const url = available && isNativeSlide(slide) ? (slide.resolvedMedia?.bgVideoUrl ?? null) : null;
+  const content = slide?.content as { bgVideoFit?: 'cover' | 'contain'; audio?: boolean } | null | undefined;
+  const fit = content?.bgVideoFit ?? 'cover';
+  const audio = content?.audio === true;
+  useEffect(() => {
+    controller.current?.want(url ? { url, fit, audio } : null);
+  }, [url, fit, audio, displayId]);
+
+  const failed = url !== null && state?.url === url && state.state === 'browser';
+  return { available, covering: url !== null && !failed, browserUrl: failed ? url : null };
+}
 
 interface PlayerProps {
   displayId: string;
@@ -729,14 +788,19 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
   // is mounted exactly once and persists across slide rotations. Without
   // this, every cycle remounted a fresh <video> and Blob re-streamed the
   // file.
+  //
+  // A full-screen video the native player will show is left out: a hidden
+  // <video> would decode it a second time.
+  const native = useNativeVideo(pool, currentIndex, displayId);
   const poolVideoUrls = useMemo(() => {
     const urls = new Set<string>();
     for (const s of pool) {
       const u = s.resolvedMedia?.bgVideoUrl;
-      if (u) urls.add(u);
+      if (!u || (native.available && isNativeSlide(s) && u !== native.browserUrl)) continue;
+      urls.add(u);
     }
     return [...urls];
-  }, [pool]);
+  }, [pool, native.available, native.browserUrl]);
 
   if (!ready || pool.length === 0) {
     return <div className="w-full h-full bg-navy-900" />;
@@ -769,7 +833,7 @@ export function Player({ displayId, playerKey = null }: PlayerProps) {
     <div className="relative w-full h-full bg-navy-900">
       <ManifestTheme theme={theme} />
       <FitCanvas orientation={orientation}>
-        <BgVideoStack urls={poolVideoUrls} activeUrl={currentVideoUrl} fit={currentVideoFit} audio={currentVideoAudio} onStuck={onVideoStuck} />
+        <BgVideoStack urls={poolVideoUrls} activeUrl={native.covering ? null : currentVideoUrl} fit={currentVideoFit} audio={currentVideoAudio} onStuck={onVideoStuck} />
         <SlideFrame
           slideId={`${current.id}-${currentIndex}`}
           holdMs={holdMs}
